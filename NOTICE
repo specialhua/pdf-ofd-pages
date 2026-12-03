@@ -1,0 +1,17 @@
+PDF and OFD Page Extractor
+Copyright 2026 PDF and OFD Page Extractor contributors
+
+The application source is licensed under Apache License 2.0. See LICENSE.
+
+The OFD engine is ofdrw-rs, distributed under Apache License 2.0.
+Source: https://github.com/specialhua/ofdrw-rs
+Revision: 1dea66e772841b12d831c448f032c73dc0dda080
+The engine's original attribution notices are in licenses/ofdrw-rs-NOTICE.
+
+This application uses Slint 1.19.1 under the Slint Royalty-free Desktop,
+Mobile, and Web Applications License 2.0.
+License: licenses/LicenseRef-Slint-Royalty-free-2.0.md
+Source: https://github.com/slint-ui/slint
+
+The Noto Sans CJK SC and Noto Serif CJK SC fonts are distributed under the
+SIL Open Font License 1.1. See assets/fonts/OFL.txt.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PDF与OFD页面提取工具（2.0 测试）
+Comment=Rust 版真机测试
+Exec=/usr/bin/pdf-ofd-extractor-next %f
+Icon=pdf-ofd-extractor-next
+Terminal=false
+Categories=Office;Utility;
+MimeType=application/pdf;application/ofd;

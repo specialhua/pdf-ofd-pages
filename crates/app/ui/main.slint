@@ -1,0 +1,302 @@
+import { AboutSlint, Button, CheckBox, LineEdit, ScrollView, SpinBox, Palette } from "std-widgets.slint";
+
+export struct Thumbnail {
+    index: int,
+    top: length,
+    paper-height: length,
+    image: image,
+    ready: bool,
+    failed: bool,
+    selected: bool,
+}
+
+export struct ThumbnailBounds {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+}
+
+component PageTile inherits Rectangle {
+    in property <Thumbnail> thumbnail;
+    in property <bool> enabled;
+    callback toggle();
+    callback hover(bool, length, length, ThumbnailBounds);
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.thumbnail.paper-height;
+        background: Palette.control-background;
+        if root.thumbnail.ready && !root.thumbnail.failed: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.thumbnail.image;
+            image-fit: contain;
+            image-rendering: smooth;
+        }
+        if root.thumbnail.selected: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-width: 2px;
+            border-color: Palette.accent-background;
+        }
+        if !root.thumbnail.ready || root.thumbnail.failed: Text {
+            text: root.thumbnail.failed ? "渲染失败" : "加载中…";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        pointer := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.toggle(); }
+            changed has-hover => { root.update-hover(); }
+            changed mouse-x => { if self.has-hover { root.update-hover(); } }
+            changed mouse-y => { if self.has-hover { root.update-hover(); } }
+        }
+    }
+    CheckBox {
+        x: 0px;
+        y: root.thumbnail.paper-height + 4px;
+        height: 26px;
+        text: "\{root.thumbnail.index + 1}";
+        checked: root.thumbnail.selected;
+        enabled: root.enabled;
+        toggled => { root.toggle(); }
+    }
+    function update-hover() {
+        let origin = pointer.absolute-position;
+        root.hover(pointer.has-hover, origin.x + pointer.mouse-x, origin.y + pointer.mouse-y, {
+            left: origin.x, top: origin.y, right: origin.x + pointer.width, bottom: origin.y + pointer.height
+        });
+    }
+}
+
+export component ScreenPreview inherits Window {
+    title: "页面预览";
+    no-frame: true;
+    always-on-top: true;
+    background: white;
+    in property <image> page-image;
+
+    Image {
+        width: root.width;
+        height: root.height;
+        image-fit: contain;
+        image-rendering: smooth;
+        source: root.page-image;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "PDF 与 OFD 页面提取工具";
+    preferred-width: 1100px;
+    preferred-height: 760px;
+
+    in property <string> file-name: "请打开一个 PDF 或 OFD 文件";
+    in property <int> page-count;
+    in property <bool> is-ofd;
+    in property <int> selected-count;
+    in property <string> report;
+    in property <string> thumbnail-report;
+    in property <string> status;
+    in property <bool> busy;
+    in property <[Thumbnail]> thumbnails;
+    in-out property <string> page-ranges;
+    private property <bool> show-diagnostics;
+    in-out property <int> requested-columns: 5;
+    out property <int> grid-columns: max(1, min(requested-columns, floor((grid.visible-width - 14px) / 85px)));
+    out property <length> paper-width: max(1px, grid.column-width - 8px);
+    out property <length> grid-scroll-top: max(0px, -grid.content-y);
+    out property <length> grid-view-height: show-diagnostics ? 0px : grid.visible-height;
+    in property <length> grid-content-height;
+
+    in property <bool> preview-visible;
+    in property <image> preview-image;
+    in property <float> preview-aspect: 0.707;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <ThumbnailBounds> anchor-paper;
+    private property <length> preview-gap: 10px;
+    private property <length> preview-margin: 8px;
+    private property <length> preview-frame: 12px;
+    private property <length> preview-inset: preview-gap + preview-margin + preview-frame;
+    private property <length> preview-inner-width: max(1px, root.width - 2 * preview-margin - preview-frame);
+    private property <length> preview-inner-height: max(1px, root.height - 2 * preview-margin - preview-frame);
+    private property <length> preview-left-space: max(0px, anchor-paper.left - preview-inset);
+    private property <length> preview-right-space: max(0px, root.width - anchor-paper.right - preview-inset);
+    private property <length> preview-top-space: max(0px, anchor-paper.top - preview-inset);
+    private property <length> preview-bottom-space: max(0px, root.height - anchor-paper.bottom - preview-inset);
+    private property <length> preview-side-width: max(preview-left-space, preview-right-space);
+    private property <length> preview-side-height: min(preview-inner-height, preview-side-width / preview-aspect);
+    private property <length> preview-stack-height: min(max(preview-top-space, preview-bottom-space), preview-inner-width / preview-aspect);
+    // 单列且纸面占满窗口时，至少留出鼠标所在位置。
+    private property <bool> preview-avoid-paper: max(preview-side-height, preview-stack-height) >= 56px;
+    private property <bool> preview-stacked: preview-avoid-paper && preview-stack-height > preview-side-height;
+    private property <bool> preview-on-right: preview-avoid-paper
+        ? preview-right-space >= preview-left-space
+        : root.width - root.anchor-x >= root.anchor-x;
+    private property <bool> preview-below: preview-bottom-space >= preview-top-space;
+    out property <length> preview-max-width: preview-stacked ? preview-inner-width
+        : max(1px, preview-avoid-paper ? preview-side-width : max(root.width - root.anchor-x, root.anchor-x) - preview-inset);
+    out property <length> preview-max-height: preview-stacked
+        ? max(preview-top-space, preview-bottom-space) : preview-inner-height;
+    private property <length> preview-edge-x: !preview-avoid-paper ? anchor-x
+        : preview-on-right ? anchor-paper.right : anchor-paper.left;
+    out property <length> preview-x: preview-stacked
+        ? clamp((anchor-paper.left + anchor-paper.right - preview-display-width) / 2, preview-margin, root.width - preview-display-width - preview-margin)
+        : preview-on-right ? preview-edge-x + preview-gap : preview-edge-x - preview-display-width - preview-gap;
+    private property <length> preview-image-height: min(preview-max-height, preview-max-width / preview-aspect);
+    private property <length> preview-display-width: preview-image-height * preview-aspect + preview-frame;
+    private property <length> preview-display-height: preview-image-height + preview-frame;
+
+    callback open();
+    callback export-selection(bool);
+    callback toggle-page(int);
+    callback select-all(bool);
+    callback invert-selection();
+    callback add-page-ranges();
+    callback document-opened(int, [float], bool);
+    callback thumbnail-window-changed();
+    callback grid-moved();
+    callback thumbnail-ready(int, int, image, bool, int);
+    callback hover-thumbnail(int, bool, length, length, ThumbnailBounds);
+    callback cancel-preview();
+    callback preview-ready(int, int, int, image, string);
+    callback reset-thumbnail-scroll();
+    reset-thumbnail-scroll => { grid.content-y = 0px; }
+    callback scroll-thumbnail-grid(length);
+    scroll-thumbnail-grid(top) => { grid.content-y = -top; }
+
+    changed grid-scroll-top => { root.grid-moved(); }
+    changed grid-columns => { root.grid-moved(); }
+    changed paper-width => { root.grid-moved(); }
+    changed grid-view-height => { root.thumbnail-window-changed(); }
+    changed width => { root.cancel-preview(); }
+    changed height => { root.cancel-preview(); }
+    changed show-diagnostics => { root.cancel-preview(); }
+    changed busy => {
+        if root.busy { root.cancel-preview(); }
+        root.thumbnail-window-changed();
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "打开文件"; primary: true; enabled: !root.busy; clicked => { root.open(); } }
+            Text { text: root.file-name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            if root.page-count > 0: Text { text: "共 \{root.page-count} 页"; vertical-alignment: center; }
+            Text { text: "每行页数"; vertical-alignment: center; }
+            SpinBox {
+                minimum: 1;
+                maximum: 20;
+                value <=> root.requested-columns;
+                horizontal-stretch: 0;
+            }
+            Button {
+                text: root.show-diagnostics ? "返回页面" : "诊断";
+                clicked => { root.show-diagnostics = !root.show-diagnostics; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                text <=> root.page-ranges;
+                placeholder-text: "页码范围，例如 1-3,5";
+                enabled: root.page-count > 0 && !root.busy;
+                horizontal-stretch: 1;
+                accepted => { root.add-page-ranges(); }
+            }
+            Button { text: "追加"; enabled: root.page-count > 0 && !root.busy; clicked => { root.add-page-ranges(); } }
+            Button { text: "全选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.select-all(true); } }
+            Button { text: "清空"; enabled: (root.selected-count > 0 || root.page-ranges != "") && !root.busy; clicked => { root.select-all(false); } }
+            Button { text: "反选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.invert-selection(); } }
+            Text { text: "已选 \{root.selected-count} 页"; vertical-alignment: center; }
+            Button {
+                text: "导出 PDF";
+                enabled: root.page-count > 0 && !root.busy;
+                clicked => { root.export-selection(false); }
+            }
+            if root.is-ofd: Button {
+                text: "导出 OFD";
+                enabled: root.page-count > 0 && !root.busy;
+                clicked => { root.export-selection(true); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Palette.alternate-background;
+            border-radius: 8px;
+            grid := ScrollView {
+                width: parent.width;
+                height: parent.height;
+                visible: !root.show-diagnostics;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, root.grid-content-height);
+                property <length> column-width: (self.visible-width - 14px) / root.grid-columns;
+
+                for thumb in root.thumbnails: PageTile {
+                    x: mod(thumb.index, root.grid-columns) * grid.column-width + 4px;
+                    y: thumb.top + 4px;
+                    width: root.paper-width;
+                    height: thumb.paper-height + 30px;
+                    thumbnail: thumb;
+                    enabled: !root.busy && !root.show-diagnostics;
+                    toggle => { root.toggle-page(thumb.index); }
+                    hover(inside, x, y, paper) => {
+                        root.hover-thumbnail(thumb.index, inside, x, y, paper);
+                    }
+                }
+            }
+            if root.show-diagnostics: VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding: 12px;
+                spacing: 8px;
+                Text { text: "耗时与环境"; font-weight: 700; }
+                    if root.thumbnail-report != "": Text { text: root.thumbnail-report; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: max(self.visible-height, info.preferred-height);
+                    info := Text {
+                        width: parent.visible-width - 12px;
+                        text: root.report;
+                        wrap: word-wrap;
+                    }
+                }
+                AboutSlint { height: 70px; }
+            }
+        }
+        Text {
+            text: root.status;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    // 悬浮层和缩略图在同一窗口，鼠标事件仍由缩略图接收。
+    if root.preview-visible: Rectangle {
+        width: root.preview-display-width;
+        height: root.preview-display-height;
+        x: root.preview-x;
+        y: root.preview-stacked
+            ? root.preview-below ? root.anchor-paper.bottom + root.preview-gap : root.anchor-paper.top - self.height - root.preview-gap
+            : clamp(root.anchor-y - self.height / 2, root.preview-margin, root.height - self.height - root.preview-margin);
+        background: Palette.control-background;
+        border-width: 1px;
+        border-color: Palette.foreground;
+        border-radius: 6px;
+        Image {
+            width: parent.width - 12px;
+            height: parent.height - 12px;
+            image-fit: contain;
+            image-rendering: smooth;
+            source: root.preview-image;
+        }
+    }
+}

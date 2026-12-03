@@ -1,0 +1,177 @@
+//! 统一的文档接口，界面不区分 PDF 和 OFD。
+
+use crate::fonts;
+use hayro::hayro_syntax::Pdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use std::path::Path;
+use std::sync::Arc;
+
+/// 不透明 RGBA 像素
+pub struct PageImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PreviewSize {
+    pub fn from_logical(width: f32, height: f32, factor: f32) -> Self {
+        Self {
+            width: (width * factor).ceil().max(1.0) as u32,
+            height: (height * factor).ceil().max(1.0) as u32,
+        }
+    }
+}
+
+pub enum Document {
+    Pdf(Pdf),
+    Ofd(Arc<ofdrw::OfdDocument>, Vec<ofdrw::PageInfo>),
+}
+
+impl Document {
+    /// 按文件内容判断格式，不看扩展名
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+        if data.starts_with(b"PK") {
+            let doc =
+                ofdrw::OfdDocument::from_bytes(&data).map_err(|e| format!("无法打开 OFD：{e}"))?;
+            let pages = doc.pages().map_err(|e| format!("无法读取 OFD 页面：{e}"))?;
+            Ok(Self::Ofd(Arc::new(doc), pages))
+        } else {
+            Pdf::new(data)
+                .map(Self::Pdf)
+                .map_err(|e| format!("无法打开 PDF：{e:?}"))
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        match self {
+            Self::Pdf(pdf) => pdf.pages().len(),
+            Self::Ofd(_, pages) => pages.len(),
+        }
+    }
+
+    pub fn thumbnail(&self, index: usize, edge: u32) -> Result<PageImage, String> {
+        self.render(index, self.thumbnail_dpi(index, edge)?)
+    }
+
+    pub fn thumbnail_dpi(&self, index: usize, edge: u32) -> Result<f32, String> {
+        self.fitted_dpi(
+            index,
+            PreviewSize {
+                width: edge,
+                height: edge,
+            },
+            1200.0,
+        )
+    }
+
+    pub fn preview_dpi(&self, index: usize, size: PreviewSize) -> Result<f32, String> {
+        self.fitted_dpi(index, size, 1200.0)
+    }
+
+    pub fn page_ratios(&self) -> Vec<f32> {
+        (0..self.page_count())
+            .map(|index| match self.page_size(index) {
+                Ok((width, height, _))
+                    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
+                {
+                    (height / width) as f32
+                }
+                _ => std::f32::consts::SQRT_2,
+            })
+            .collect()
+    }
+
+    fn page_size(&self, index: usize) -> Result<(f64, f64, f64), String> {
+        Ok(match self {
+            Self::Pdf(pdf) => {
+                let page = pdf.pages().get(index).ok_or("页码超出范围")?;
+                let (width, height) = page.render_dimensions();
+                (width as f64, height as f64, 72.0)
+            }
+            Self::Ofd(_, pages) => {
+                let [_, _, width, height] = pages
+                    .get(index)
+                    .ok_or("页码超出范围")?
+                    .physical_box
+                    .ok_or("无法读取页面尺寸")?;
+                (width, height, 25.4)
+            }
+        })
+    }
+
+    fn fitted_dpi(&self, index: usize, size: PreviewSize, max_dpi: f64) -> Result<f32, String> {
+        let (width, height, units_per_inch) = self.page_size(index)?;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err("页面尺寸无效".into());
+        }
+        // 大窗口下最多渲染约 3 百万像素，避免悬停占用过多内存。
+        let scale = (f64::from(size.width) / width)
+            .min(f64::from(size.height) / height)
+            .min((3_000_000.0 / (width * height)).sqrt())
+            .min(2560.0 / width.max(height))
+            .min(max_dpi / units_per_inch);
+        let dpi = scale * units_per_inch;
+        if !dpi.is_finite() || dpi < 1.0 || width.min(height) * scale < 1.0 {
+            return Err("页面尺寸超出预览渲染范围".into());
+        }
+        Ok(dpi as f32)
+    }
+
+    pub fn pdf_for_extraction(&self) -> Result<lopdf::Document, String> {
+        let result = match self {
+            Self::Pdf(pdf) => lopdf::Document::load_mem(pdf.data().as_ref()),
+            Self::Ofd(doc, _) => {
+                let pdf = doc.to_pdf().map_err(|e| format!("OFD 转换失败：{e}"))?;
+                lopdf::Document::load_mem(&pdf)
+            }
+        };
+        result.map_err(|e| format!("无法读取用于提取的 PDF：{e}"))
+    }
+
+    pub fn render(&self, index: usize, dpi: f32) -> Result<PageImage, String> {
+        match self {
+            Self::Pdf(pdf) => {
+                let page = pdf.pages().get(index).ok_or("页码超出范围")?;
+                let scale = dpi / 72.0;
+                let pixmap = hayro::render(
+                    page,
+                    &RenderCache::new(),
+                    &fonts::interpreter_settings(),
+                    &RenderSettings::default(),
+                    &PixmapSettings {
+                        x_scale: scale,
+                        y_scale: scale,
+                        bg_color: WHITE,
+                    },
+                );
+                Ok(PageImage {
+                    width: pixmap.width().into(),
+                    height: pixmap.height().into(),
+                    // 白底不透明，预乘与否结果相同
+                    rgba: pixmap.data_as_u8_slice().to_vec(),
+                })
+            }
+            Self::Ofd(doc, _) => render_ofd(doc, index, dpi),
+        }
+    }
+}
+
+pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<PageImage, String> {
+    // 直接取白底像素，省掉 PNG 的压缩和解压。
+    let page = doc
+        .page_rgba(index, dpi.into())
+        .map_err(|e| format!("OFD 渲染失败：{e}"))?;
+    Ok(PageImage {
+        width: page.width,
+        height: page.height,
+        rgba: page.pixels,
+    })
+}

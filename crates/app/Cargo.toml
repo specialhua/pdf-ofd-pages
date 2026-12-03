@@ -1,0 +1,26 @@
+[package]
+name = "pdf-ofd-extractor"
+version = "2.0.0-alpha.12"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ofdrw = { git = "https://github.com/specialhua/ofdrw-rs", rev = "1dea66e772841b12d831c448f032c73dc0dda080" }
+hayro = "0.9.0"
+fontdb = "0.24.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+lopdf = { version = "0.46.0", default-features = false }
+rfd = "0.18.0"
+roxmltree = "0.21.2"
+same-file = "1.0"
+tempfile = "3"
+# 软件渲染：不依赖显卡驱动
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 只为打开 Slint 所用 fontique 的 feature：运行时加载 libfontconfig，交叉编译不需要目标系统的开发包
+fontique = { version = "0.12.0", default-features = false, features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
