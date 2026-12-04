@@ -99,35 +99,32 @@ jobs:
             dist/*_linux_*.AppImage
 
   build-macos:
-    name: macOS ${{ matrix.arch }} (desktop)
+    name: macOS arm64 & x86_64 (desktop)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build macOS app & DMG
+      - name: Build macOS arm64 app & DMG
         env:
-          MACOS_ARCH: ${{ matrix.arch }}
+          MACOS_ARCH: arm64
+        run: bash packaging/build_macos.sh
+
+      - name: Build macOS x86_64 app & DMG
+        env:
+          MACOS_ARCH: x86_64
         run: bash packaging/build_macos.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-macos-${{ matrix.arch }}
+          name: dist-macos
           path: dist/*_macos_*.dmg
 
   build-windows:
