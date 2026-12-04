@@ -1,6 +1,6 @@
 //! 真机测试用的环境信息。
 
-use crate::fonts;
+use crate::{fonts, thumbnails, window_backend};
 use std::process::Command;
 
 fn run(program: &str, args: &[&str]) -> String {
@@ -8,7 +8,13 @@ fn run(program: &str, args: &[&str]) -> String {
         .args(args)
         .output()
         .ok()
-        .and_then(|out| String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned))
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "未找到".into())
 }
 
@@ -21,10 +27,16 @@ fn chinese_fonts(db: &fontdb::Database) -> String {
                 || [
                     "CJK SC",
                     "SimSun",
+                    "NSimSun",
+                    "SimHei",
                     "Song",
                     "Hei",
                     "Kai",
                     "Fang",
+                    "YaHei",
+                    "DengXian",
+                    "YouYuan",
+                    "LiSu",
                     "UMing",
                     "UKai",
                     "PingFang",
@@ -63,16 +75,43 @@ pub fn environment(backend: &str) -> String {
     let db = fonts::system();
     let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n系统：{os}\n架构：{}，{} 核\n窗口后端：{backend}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
         env!("CARGO_PKG_VERSION"),
+        window_backend::build_profile(),
         std::env::consts::ARCH,
         std::thread::available_parallelism().map_or(0, |n| n.get()),
+        thumbnails::worker_count(),
+        window_backend::renderer_mode(),
         db.len(),
         chinese_fonts(db),
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn environment(backend: &str) -> String {
+    let os = run("cmd", &["/C", "ver"]);
+    let os = if os == "未找到" {
+        std::env::consts::OS.to_owned()
+    } else {
+        os
+    };
+    let started = std::time::Instant::now();
+    let db = fonts::system();
+    let font_ms = started.elapsed().as_millis();
+    format!(
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        env!("CARGO_PKG_VERSION"),
+        window_backend::build_profile(),
+        std::env::consts::ARCH,
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        thumbnails::worker_count(),
+        window_backend::renderer_mode(),
+        db.len(),
+        chinese_fonts(db),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn environment(backend: &str) -> String {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let os = os
@@ -86,14 +125,17 @@ pub fn environment(backend: &str) -> String {
     let db = fonts::system();
     let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n系统：{os}\n架构：{}，{} 核\nglibc：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\nzenity：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\nglibc：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\n渲染模式：{}\nzenity：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
         env!("CARGO_PKG_VERSION"),
+        window_backend::build_profile(),
         std::env::consts::ARCH,
         std::thread::available_parallelism().map_or(0, |n| n.get()),
+        thumbnails::worker_count(),
         run("getconf", &["GNU_LIBC_VERSION"]),
         var("XDG_SESSION_TYPE"),
         var("DISPLAY"),
         var("WAYLAND_DISPLAY"),
+        window_backend::renderer_mode(),
         run("zenity", &["--version"]),
         db.len(),
         chinese_fonts(db),

@@ -1,7 +1,54 @@
 use slint::{BackendSelector, PlatformError};
 
-pub fn select() -> Result<&'static str, PlatformError> {
+#[cfg(feature = "desktop")]
+const RENDERER_OVERRIDE: &str = "PDF_OFD_PAGES_RENDERER";
+
+pub fn build_profile() -> &'static str {
+    if cfg!(feature = "desktop") {
+        "通用桌面版 (desktop)"
+    } else {
+        "兼容版 (compat)"
+    }
+}
+
+pub fn renderer_mode() -> &'static str {
+    #[cfg(feature = "desktop")]
+    {
+        match configured_renderer().as_deref() {
+            Some("software") => "软件渲染（环境变量指定）",
+            Some("femtovg") => "FemtoVG（环境变量指定）",
+            _ => "FemtoVG 硬件加速优先（支持软件回退）",
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        "纯软件渲染（无显卡驱动依赖）"
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn configured_renderer() -> Option<String> {
+    std::env::var(RENDERER_OVERRIDE)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
+fn base_selector() -> BackendSelector {
     let selector = BackendSelector::new().backend_name("winit".into());
+    #[cfg(feature = "desktop")]
+    {
+        match configured_renderer().as_deref() {
+            Some("software") => return selector.renderer_name("software".into()),
+            Some("femtovg") => return selector.renderer_name("femtovg".into()),
+            _ => {}
+        }
+    }
+    selector
+}
+
+pub fn select() -> Result<&'static str, PlatformError> {
+    let selector = base_selector();
     #[cfg(target_os = "linux")]
     {
         select_linux(selector)
@@ -10,7 +57,11 @@ pub fn select() -> Result<&'static str, PlatformError> {
     {
         selector.select().map(|()| "macOS (AppKit)")
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        selector.select().map(|()| "Windows (Win32)")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         selector.select().map(|()| "自动")
     }

@@ -1,6 +1,6 @@
 //! 缩略图优先请求可见页，按文档版本丢弃旧的结果。
 
-use crate::{document::PreviewSize, grid::Grid, pages::PageList, thumbnails::OFD_WORKERS};
+use crate::{document::PreviewSize, grid::Grid, pages::PageList, thumbnails};
 use crate::{screen_preview::Screen, Job, MainWindow, ScreenPreview, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
     winit::{
@@ -16,8 +16,17 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+#[cfg(feature = "desktop")]
+const CACHE_PAGES: usize = 128;
+#[cfg(not(feature = "desktop"))]
 const CACHE_PAGES: usize = 48;
+#[cfg(feature = "desktop")]
+const CACHE_BYTES: usize = 192 * 1024 * 1024;
+#[cfg(not(feature = "desktop"))]
 const CACHE_BYTES: usize = 48 * 1024 * 1024;
+#[cfg(feature = "desktop")]
+const SCROLL_IDLE: Duration = Duration::from_millis(70);
+#[cfg(not(feature = "desktop"))]
 const SCROLL_IDLE: Duration = Duration::from_millis(180);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 
@@ -39,7 +48,6 @@ impl CachedThumbnail {
 #[derive(Clone, Copy)]
 struct ThumbnailRequest {
     edge: u32,
-    ofd: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -622,6 +630,7 @@ impl Browser {
             let mut missing = Vec::new();
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
+            let visible_range = visible.clone();
             let thumbnails: Vec<_> = visible
                 .map(|index| {
                     let page = &state.pages.entries[index];
@@ -646,20 +655,43 @@ impl Browser {
                     }
                 })
                 .collect();
+            #[cfg(feature = "desktop")]
+            let mut prefetch = Vec::new();
+            #[cfg(not(feature = "desktop"))]
+            let prefetch: Vec<(usize, u32)> = Vec::new();
+            #[cfg(feature = "desktop")]
+            if missing.is_empty() && upgrades.is_empty() && !visible_range.is_empty() {
+                let total = state.ratios.len();
+                let next_end = (visible_range.end + columns).min(total);
+                let prev_start = visible_range.start.saturating_sub(columns);
+                for index in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
+                    let paper_height = Grid::paper_height(paper_width, state.ratios[index]);
+                    let edge = thumbnail_edge(paper_width, paper_height, scale);
+                    let cached = state.cache.iter().find(|cached| cached.index == index);
+                    if cached.is_none_or(|cached| cached.edge < edge) {
+                        prefetch.push((index, edge));
+                    }
+                }
+            }
+            let _ = &visible_range;
             if !window.get_busy() && !self.scroll_timer.running() {
-                let limit = if state.is_ofd { OFD_WORKERS } else { 1 };
-                let is_ofd = state.is_ofd;
+                let limit = thumbnails::worker_count();
+                let revision = state.revision;
                 let active = state
                     .pending
-                    .values()
-                    .filter(|request| request.ofd == is_ofd)
+                    .keys()
+                    .filter(|(rev, _)| *rev == revision)
                     .count();
                 let mut available = limit.saturating_sub(active);
-                for (index, edge) in missing.into_iter().chain(upgrades) {
+                for (index, edge) in missing
+                    .into_iter()
+                    .chain(upgrades)
+                    .chain(prefetch)
+                {
                     if available == 0 {
                         break;
                     }
-                    let key = (state.revision, index);
+                    let key = (revision, index);
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         state.pending.entry(key)
                     {
@@ -670,7 +702,7 @@ impl Browser {
                         {
                             break;
                         }
-                        slot.insert(ThumbnailRequest { edge, ofd: is_ofd });
+                        slot.insert(ThumbnailRequest { edge });
                         available -= 1;
                     }
                 }
@@ -760,11 +792,17 @@ mod tests {
         let (window, clock) = test_window();
         let (sender, requests) = channel();
         let browser = Browser::connect(&window, sender);
+        let limit = thumbnails::worker_count();
         let ratios = || [std::f32::consts::SQRT_2; 100].into();
         window.invoke_document_opened(1, ratios(), false);
         window.set_page_count(100);
         browser.refresh();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
+        for expected in 0..limit {
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _)) if page == expected)
+            );
+        }
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         assert!(window.get_thumbnails().row_count() <= 36);
         update_timers_and_animations();
         let cursor = slint::LogicalPosition::new(80.0, 150.0);
@@ -845,7 +883,12 @@ mod tests {
         window.invoke_document_opened(2, ratios(), false);
         window.invoke_reset_thumbnail_scroll();
         window.invoke_thumbnail_ready(1, first_visible as i32, Image::default(), true, 20);
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(2, 0, _))));
+        for expected in 0..limit {
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(2, page, _)) if page == expected)
+            );
+        }
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         assert!(browser.state.borrow().cache.is_empty());
 
         let before = window.get_paper_width();
@@ -860,9 +903,12 @@ mod tests {
         window.invoke_document_opened(3, ratios(), true);
         window.invoke_reset_thumbnail_scroll();
         browser.refresh();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(3, 0, _))));
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(3, 1, _))));
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(3, 2, _))));
+        let initial_ofd = limit.min(window.get_thumbnails().row_count());
+        for expected in 0..initial_ofd {
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(3, page, _)) if page == expected)
+            );
+        }
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         window.invoke_thumbnail_ready(2, 0, Image::default(), true, 20);
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -874,7 +920,12 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         clock.set(clock.get() + SCROLL_IDLE);
         update_timers_and_animations();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(3, index, _)) if index > 2));
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Thumbnail(3, index, _)) if index >= initial_ofd)
+        );
+        while let Ok(job) = requests.try_recv() {
+            assert!(matches!(job, Job::Thumbnail(3, index, _) if index >= initial_ofd));
+        }
 
         window.invoke_document_opened(4, ratios(), false);
         browser.refresh();

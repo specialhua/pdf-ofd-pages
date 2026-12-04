@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! PDF 与 OFD 的预览和页面提取。
 
 mod browser;
@@ -25,6 +29,14 @@ use std::time::Instant;
 slint::include_modules!();
 
 const DPI: f32 = 144.0;
+#[cfg(feature = "desktop")]
+const PREVIEW_CACHE_LIMIT: usize = 8;
+#[cfg(not(feature = "desktop"))]
+const PREVIEW_CACHE_LIMIT: usize = 2;
+#[cfg(feature = "desktop")]
+const PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(not(feature = "desktop"))]
+const PREVIEW_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 enum Job {
     Open(PathBuf),
@@ -205,13 +217,17 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                 }
                 Job::Thumbnail(request_revision, index, edge) => {
                     let current = current.as_ref().filter(|_| revision == request_revision);
-                    if let Some((doc @ Document::Ofd(source, _), _)) = current {
+                    if let Some((doc, _)) = current {
                         if let Ok(dpi) = doc.thumbnail_dpi(index, edge) {
+                            let source = match doc {
+                                Document::Pdf(pdf) => thumbnails::Source::Pdf(Arc::clone(pdf)),
+                                Document::Ofd(ofd, _) => thumbnails::Source::Ofd(Arc::clone(ofd)),
+                            };
                             if thumbnail_pool
                                 .send(thumbnails::Task {
                                     revision,
                                     index,
-                                    doc: source.clone(),
+                                    source,
                                     dpi,
                                 })
                                 .is_ok()
@@ -219,11 +235,8 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                                 continue;
                             }
                         }
-                        thumbnails::complete(&weak, request_revision, index, None, begin);
-                    } else {
-                        let page = current.and_then(|(doc, _)| doc.thumbnail(index, edge).ok());
-                        thumbnails::complete(&weak, request_revision, index, page, begin);
                     }
+                    thumbnails::complete(&weak, request_revision, index, None, begin);
                 }
                 Job::Export(output, pages, format) => {
                     let result = current
@@ -365,10 +378,10 @@ fn preview(
         return Ok(buffer);
     }
     let page = doc.render(index, dpi)?;
-    let cacheable = page.rgba.len() <= 12 * 1024 * 1024;
+    let cacheable = page.rgba.len() <= PREVIEW_CACHE_MAX_BYTES;
     let buffer = pixel_buffer(page);
     if cacheable {
-        if recent.len() >= 2 {
+        if recent.len() >= PREVIEW_CACHE_LIMIT {
             recent.pop_front();
         }
         recent.push_back((key, buffer.clone()));

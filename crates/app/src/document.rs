@@ -30,7 +30,7 @@ impl PreviewSize {
 }
 
 pub enum Document {
-    Pdf(Pdf),
+    Pdf(Arc<Pdf>),
     Ofd(Arc<ofdrw::OfdDocument>, Vec<ofdrw::PageInfo>),
 }
 
@@ -45,7 +45,7 @@ impl Document {
             Ok(Self::Ofd(Arc::new(doc), pages))
         } else {
             Pdf::new(data)
-                .map(Self::Pdf)
+                .map(|pdf| Self::Pdf(Arc::new(pdf)))
                 .map_err(|e| format!("无法打开 PDF：{e:?}"))
         }
     }
@@ -57,6 +57,7 @@ impl Document {
         }
     }
 
+    #[cfg(test)]
     pub fn thumbnail(&self, index: usize, edge: u32) -> Result<PageImage, String> {
         self.render(index, self.thumbnail_dpi(index, edge)?)
     }
@@ -138,30 +139,32 @@ impl Document {
 
     pub fn render(&self, index: usize, dpi: f32) -> Result<PageImage, String> {
         match self {
-            Self::Pdf(pdf) => {
-                let page = pdf.pages().get(index).ok_or("页码超出范围")?;
-                let scale = dpi / 72.0;
-                let pixmap = hayro::render(
-                    page,
-                    &RenderCache::new(),
-                    &fonts::interpreter_settings(),
-                    &RenderSettings::default(),
-                    &PixmapSettings {
-                        x_scale: scale,
-                        y_scale: scale,
-                        bg_color: WHITE,
-                    },
-                );
-                Ok(PageImage {
-                    width: pixmap.width().into(),
-                    height: pixmap.height().into(),
-                    // 白底不透明，预乘与否结果相同
-                    rgba: pixmap.data_as_u8_slice().to_vec(),
-                })
-            }
+            Self::Pdf(pdf) => render_pdf(pdf, index, dpi),
             Self::Ofd(doc, _) => render_ofd(doc, index, dpi),
         }
     }
+}
+
+pub fn render_pdf(pdf: &Pdf, index: usize, dpi: f32) -> Result<PageImage, String> {
+    let page = pdf.pages().get(index).ok_or("页码超出范围")?;
+    let scale = dpi / 72.0;
+    let pixmap = hayro::render(
+        page,
+        &RenderCache::new(),
+        fonts::interpreter_settings(),
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+    Ok(PageImage {
+        width: pixmap.width().into(),
+        height: pixmap.height().into(),
+        // 白底不透明，预乘与否结果相同
+        rgba: pixmap.data_as_u8_slice().to_vec(),
+    })
 }
 
 pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<PageImage, String> {

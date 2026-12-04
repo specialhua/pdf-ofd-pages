@@ -1,27 +1,43 @@
-//! OFD 的缩略图和高清预览走不同线程，避免悬停排在整批缩略图后面。
+//! PDF 与 OFD 的缩略图统一在独立线程池并发渲染，避免悬停高清预览排在整批缩略图后面。
 
 use crate::{document, MainWindow};
+use hayro::hayro_syntax::Pdf;
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer, Weak};
 use std::sync::{
     atomic::{AtomicI32, Ordering},
     mpsc::{channel, Sender},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::Instant;
 
-pub const OFD_WORKERS: usize = 3;
+pub fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        if cfg!(feature = "desktop") {
+            cores.saturating_sub(1).clamp(2, 8)
+        } else {
+            cores.saturating_sub(1).clamp(1, 3)
+        }
+    })
+}
+
+pub enum Source {
+    Pdf(Arc<Pdf>),
+    Ofd(Arc<ofdrw::OfdDocument>),
+}
 
 pub struct Task {
     pub revision: i32,
     pub index: usize,
-    pub doc: Arc<ofdrw::OfdDocument>,
+    pub source: Source,
     pub dpi: f32,
 }
 
 pub fn start(window: &Weak<MainWindow>, active_revision: &Arc<AtomicI32>) -> Sender<Task> {
     let (sender, receiver) = channel::<Task>();
     let receiver = Arc::new(Mutex::new(receiver));
-    for _ in 0..OFD_WORKERS {
+    for _ in 0..worker_count() {
         let receiver = receiver.clone();
         let window = window.clone();
         let active_revision = active_revision.clone();
@@ -30,7 +46,7 @@ pub fn start(window: &Weak<MainWindow>, active_revision: &Arc<AtomicI32>) -> Sen
             let Ok(Task {
                 revision,
                 index,
-                doc,
+                source,
                 dpi,
             }) = task
             else {
@@ -38,7 +54,10 @@ pub fn start(window: &Weak<MainWindow>, active_revision: &Arc<AtomicI32>) -> Sen
             };
             let started = Instant::now();
             let page = (active_revision.load(Ordering::Relaxed) == revision)
-                .then(|| document::render_ofd(&doc, index, dpi).ok())
+                .then(|| match &source {
+                    Source::Pdf(pdf) => document::render_pdf(pdf, index, dpi).ok(),
+                    Source::Ofd(doc) => document::render_ofd(doc, index, dpi).ok(),
+                })
                 .flatten();
             complete(&window, revision, index, page, started);
         });

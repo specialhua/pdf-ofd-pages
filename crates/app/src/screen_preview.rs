@@ -138,6 +138,11 @@ impl Screen {
         });
 
         preview.show()?;
+        #[cfg(target_os = "windows")]
+        {
+            use slint::winit_030::winit::platform::windows::WindowExtWindows;
+            let _ = window.with_winit_window(|native| native.set_skip_taskbar(true));
+        }
         Ok(preview)
     }
 }

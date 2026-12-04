@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            check_compat: true
+          - name: Linux
+            os: ubuntu-latest
+            check_compat: true
+          - name: Windows
+            os: windows-latest
+            check_compat: false
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test (desktop)
+        run: cargo test --locked
+
+      - name: Clippy (desktop)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (compat)
+        if: matrix.check_compat
+        run: cargo test --locked --no-default-features --features compat
+
+      - name: Clippy (compat)
+        if: matrix.check_compat
+        run: cargo clippy --locked --all-targets --no-default-features --features compat -- -D warnings

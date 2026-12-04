@@ -2,7 +2,8 @@
 
 use hayro::hayro_interpret::font::{FallbackFontQuery, FontData, FontQuery};
 use hayro::hayro_interpret::InterpreterSettings;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 static SANS: &[u8] = include_bytes!("../../../assets/fonts/NotoSansCJKsc-Regular.otf");
 static SERIF: &[u8] = include_bytes!("../../../assets/fonts/NotoSerifCJKsc-Regular.otf");
@@ -14,6 +15,11 @@ pub fn system() -> &'static fontdb::Database {
         db.load_system_fonts();
         db
     })
+}
+
+fn system_font_cache() -> &'static RwLock<HashMap<fontdb::ID, (FontData, u32)>> {
+    static CACHE: OnceLock<RwLock<HashMap<fontdb::ID, (FontData, u32)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn find_system(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
@@ -29,21 +35,41 @@ fn find_system(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
             ..Default::default()
         })
     })?;
-    db.with_face_data(id, |data, index| (Arc::new(data.to_vec()) as FontData, index))
+    if let Ok(cache) = system_font_cache().read() {
+        if let Some((data, index)) = cache.get(&id) {
+            return Some((Arc::clone(data), *index));
+        }
+    }
+    let loaded = db.with_face_data(id, |data, index| (Arc::new(data.to_vec()) as FontData, index))?;
+    if let Ok(mut cache) = system_font_cache().write() {
+        cache.insert(id, (Arc::clone(&loaded.0), loaded.1));
+    }
+    Some(loaded)
 }
 
 fn bundled(query: &FallbackFontQuery) -> (FontData, u32) {
+    static SANS_DATA: OnceLock<FontData> = OnceLock::new();
+    static SERIF_DATA: OnceLock<FontData> = OnceLock::new();
+
     let names = [&query.font_family, &query.font_name, &query.post_script_name];
     let serif = query.is_serif
         || names.into_iter().flatten().any(|name| {
             let name = name.to_lowercase();
-            ["song", "simsun", "宋", "fang", "仿", "kai", "楷"].iter().any(|key| name.contains(key))
+            ["song", "simsun", "宋", "fang", "仿", "kai", "楷"]
+                .iter()
+                .any(|key| name.contains(key))
         });
-    (Arc::new(if serif { SERIF } else { SANS }), 0)
+    let data = if serif {
+        SERIF_DATA.get_or_init(|| Arc::new(SERIF))
+    } else {
+        SANS_DATA.get_or_init(|| Arc::new(SANS))
+    };
+    (Arc::clone(data), 0)
 }
 
-pub fn interpreter_settings() -> InterpreterSettings {
-    InterpreterSettings {
+pub fn interpreter_settings() -> &'static InterpreterSettings {
+    static SETTINGS: OnceLock<InterpreterSettings> = OnceLock::new();
+    SETTINGS.get_or_init(|| InterpreterSettings {
         font_resolver: Arc::new(|query| match query {
             FontQuery::Standard(font) => Some(font.get_font_data()),
             FontQuery::Fallback(query) => find_system(query).or_else(|| {
@@ -55,5 +81,5 @@ pub fn interpreter_settings() -> InterpreterSettings {
             }),
         }),
         ..Default::default()
-    }
+    })
 }
