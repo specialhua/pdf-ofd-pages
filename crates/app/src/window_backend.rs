@@ -6,7 +6,11 @@ pub fn select() -> Result<&'static str, PlatformError> {
     {
         select_linux(selector)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        selector.select().map(|()| "macOS (AppKit)")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         selector.select().map(|()| "自动")
     }
@@ -19,7 +23,7 @@ fn select_linux(selector: BackendSelector) -> Result<&'static str, PlatformError
         platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11},
     };
 
-    const BACKEND_OVERRIDE: &str = "PDF_EXTRACTOR_WINDOW_BACKEND";
+    const BACKEND_OVERRIDE: &str = "PDF_OFD_PAGES_WINDOW_BACKEND";
     let mut builder = EventLoop::with_user_event();
     if std::env::var(BACKEND_OVERRIDE).as_deref() == Ok("wayland") {
         builder.with_wayland();

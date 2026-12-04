@@ -54,10 +54,17 @@ fn main() {
     if args.first().map(String::as_str) == Some("--selftest") {
         std::process::exit(selftest(&args[1..]));
     }
-    if let Err(error) = run_gui(args.first().map(PathBuf::from), started) {
+    if let Err(error) = run_gui(initial_file(&args), started) {
         eprintln!("无法启动界面：{error}");
         std::process::exit(1);
     }
+}
+
+fn initial_file(args: &[String]) -> Option<PathBuf> {
+    // macOS 从访达启动 .app 时可能传入 -psn_* 进程序号参数
+    args.iter()
+        .find(|arg| !arg.starts_with("-psn_"))
+        .map(PathBuf::from)
 }
 
 /// 不开窗口，逐个渲染首页。用法：--selftest 输出目录 文件...
@@ -367,4 +374,17 @@ fn preview(
         recent.push_back((key, buffer.clone()));
     }
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial_file;
+    use std::path::PathBuf;
+
+    #[test]
+    fn skips_macos_process_serial_number_argument() {
+        let args = vec!["-psn_0_12345".into(), "demo.ofd".into()];
+        assert_eq!(initial_file(&args), Some(PathBuf::from("demo.ofd")));
+        assert_eq!(initial_file(&["-psn_0_12345".into()]), None);
+    }
 }

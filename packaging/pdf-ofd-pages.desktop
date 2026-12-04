@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PDF与OFD页面整理
+Comment=快速预览与整理 PDF/OFD 页面
+Exec=/usr/bin/pdf-ofd-pages %f
+Icon=pdf-ofd-pages
+Terminal=false
+Categories=Office;Utility;
+MimeType=application/pdf;application/ofd;

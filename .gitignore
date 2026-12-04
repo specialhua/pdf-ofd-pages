@@ -2,3 +2,5 @@
 /dist/
 .DS_Store
 *.deb
+*.dmg
+*.app

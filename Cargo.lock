@@ -3678,7 +3678,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdf-ofd-extractor"
+name = "pdf-ofd-pages"
 version = "2.0.0-alpha.12"
 dependencies = [
  "fontdb",
