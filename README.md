@@ -1,6 +1,6 @@
 # pdf-ofd-pages（PDF 与 OFD 页面整理）
 
-基于 Rust 与 Slint 的轻量跨平台页面整理小工具，支持 **macOS、Windows、通用现代 Linux** 以及 **统信 UOS V20（离线兼容）**。专注丝滑打开 PDF / OFD、快速平铺与悬停大图预览，以及选页提取（后续规划旋转、拖拽排序等页面级操作）并导出为 PDF 或原生 OFD。原生 OFD 导出支持保留所选页面所在文档体的附件和有效跳转。
+基于 Rust 与 Slint 的轻量跨平台页面整理小工具，支持 **macOS、Windows、通用现代 Linux** 以及 **统信 UOS V20（离线兼容）**。专注丝滑打开 PDF / OFD、快速平铺与悬停大图预览，支持**选页、无损页面旋转、拖拽调整页序、移除与撤销重做**，并可导出为 PDF 或原生 OFD（原生 OFD 导出保留所选页面所在文档体的附件、有效跳转，并支持自定义页序与刚体旋转）。
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
 
@@ -28,7 +28,7 @@ cargo test --locked --no-default-features --features compat
 cargo clippy --locked --all-targets --no-default-features --features compat -- -D warnings
 ```
 
-首次构建需要获取 Cargo 依赖。OFD 引擎的来源、固定版本和回归流程见 [OFD 引擎与对标](docs/ofd-engine.md)。
+首次构建需要获取 Cargo 依赖。OFD 引擎的来源、固定版本和跟随 Java 版 OFDRW 的联动流程见 [OFD 引擎与对标](docs/ofd-engine.md)，版本规划见 [产品路线图](docs/roadmap.md)。
 
 ## 构建各平台安装包
 
@@ -40,7 +40,7 @@ cargo clippy --locked --all-targets --no-default-features --features compat -- -
 rustup target add aarch64-unknown-linux-gnu
 bash packaging/build_deb.sh
 # 如需 x86_64 统信/信创机：UOS_ARCH=amd64 bash packaging/build_deb.sh
-sudo dpkg -i dist/pdf-ofd-pages_2.0.0~alpha.12_uos20_arm64.deb
+sudo dpkg -i dist/pdf-ofd-pages_2.0.0_uos20_arm64.deb
 pdf-ofd-pages
 ```
 

@@ -1,5 +1,7 @@
 use crate::document::Document;
-use std::collections::BTreeSet;
+use crate::pages::{ExportPage, Rotation};
+use lopdf::{Object, ObjectId};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 pub fn parse_pages(text: &str, count: usize) -> Result<BTreeSet<u32>, String> {
@@ -37,26 +39,100 @@ pub fn save_pdf(
     doc: &Document,
     source: &Path,
     output: &Path,
-    pages: &BTreeSet<u32>,
+    pages: &[ExportPage],
 ) -> Result<(), String> {
     check_destination(source, output)?;
+    if pages.is_empty() {
+        return Err("请选择要导出的页面".into());
+    }
+
+    // Fast path: for unsigned OFD documents, extract & rotate the subset first
+    // before converting to PDF so large OFDs only convert the selected pages.
+    if let Document::Ofd(ofd, page_info) = doc {
+        if let Ok(subset) = crate::ofd_subset::extract(ofd, page_info, pages) {
+            let pdf_bytes = subset
+                .to_pdf()
+                .map_err(|e| format!("OFD 转换 PDF 失败：{e}"))?;
+            return write_bytes_atomically(output, &pdf_bytes, "无法写入 PDF");
+        }
+    }
 
     let mut pdf = doc.pdf_for_extraction()?;
     let original = pdf.get_pages();
-    if original.len() != doc.page_count() || pages.iter().any(|page| !original.contains_key(page)) {
+    if original.len() != doc.page_count()
+        || pages
+            .iter()
+            .any(|page| !original.contains_key(&page.source_page))
+    {
         return Err("预览与导出的页码不一致".into());
     }
+    let mut selected_set = HashSet::with_capacity(pages.len());
+    for page in pages {
+        if !selected_set.insert(page.source_page) {
+            return Err("导出列表包含重复页码".into());
+        }
+    }
+
+    let expected: Vec<(ObjectId, Rotation)> = pages
+        .iter()
+        .map(|page| (original[&page.source_page], page.rotation))
+        .collect();
+
+    // Preserve inherited attributes (MediaBox, CropBox, Resources, Rotate) from
+    // any intermediate /Pages nodes before flattening & reordering /Kids.
+    let pages_root_id = pdf
+        .catalog()
+        .and_then(|catalog| catalog.get(b"Pages"))
+        .and_then(Object::as_reference)
+        .map_err(|e| format!("无法读取 PDF 页面树：{e}"))?;
+
+    let mut inherited_rotates = Vec::with_capacity(expected.len());
+    for &(page_id, _) in &expected {
+        let rotate = materialize_inherited_page_attrs(&mut pdf, page_id, pages_root_id)?;
+        inherited_rotates.push(rotate);
+    }
+
     let removed: Vec<u32> = original
         .keys()
-        .filter(|page| !pages.contains(page))
+        .filter(|page| !selected_set.contains(page))
         .copied()
         .collect();
     if !removed.is_empty() {
         pdf.delete_pages(&removed);
-        pdf.prune_objects();
     }
-    let expected: Vec<_> = pages.iter().map(|page| original[page]).collect();
-    if !pdf.page_iter().eq(expected) {
+
+    // Rebuild root /Pages /Kids in the exact requested order and apply /Rotate.
+    for (&(page_id, rotation), base_rotate) in expected.iter().zip(inherited_rotates) {
+        let dict = pdf
+            .get_object_mut(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|e| format!("无法更新 PDF 页面属性：{e}"))?;
+        dict.set("Parent", Object::Reference(pages_root_id));
+        if rotation != Rotation::Deg0 {
+            let total = (base_rotate + i64::from(rotation.degrees())).rem_euclid(360);
+            dict.set("Rotate", Object::Integer(total));
+        }
+    }
+    {
+        let root_dict = pdf
+            .get_object_mut(pages_root_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|e| format!("无法更新 PDF 页面树：{e}"))?;
+        root_dict.set(
+            "Kids",
+            Object::Array(
+                expected
+                    .iter()
+                    .map(|&(id, _)| Object::Reference(id))
+                    .collect(),
+            ),
+        );
+        root_dict.set("Count", Object::Integer(expected.len() as i64));
+    }
+    pdf.prune_objects();
+
+    let expected_ids: Vec<_> = expected.iter().map(|&(id, _)| id).collect();
+    if !pdf.page_iter().eq(expected_ids) {
         return Err("无法生成所选页面".into());
     }
 
@@ -72,19 +148,108 @@ pub fn save_pdf(
     Ok(())
 }
 
+/// Copy any inheritable attributes defined on intermediate `/Pages` nodes down
+/// to `page_id`, and return the page's effective initial `/Rotate` angle.
+fn materialize_inherited_page_attrs(
+    pdf: &mut lopdf::Document,
+    page_id: ObjectId,
+    pages_root_id: ObjectId,
+) -> Result<i64, String> {
+    const INHERITABLE: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Resources", b"Rotate"];
+    let mut found: [Option<Object>; 4] = [None, None, None, None];
+    let mut own_present = [false; 4];
+
+    if let Ok(dict) = pdf.get_object(page_id).and_then(Object::as_dict) {
+        for (slot, key) in INHERITABLE.iter().enumerate() {
+            if let Ok(value) = dict.get(key) {
+                own_present[slot] = true;
+                found[slot] = Some(value.clone());
+            }
+        }
+    }
+
+    let mut cursor = pdf
+        .get_object(page_id)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|dict| dict.get(b"Parent").ok())
+        .and_then(|obj| obj.as_reference().ok());
+    let mut depth = 0usize;
+    while let Some(parent_id) = cursor {
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        let Ok(dict) = pdf.get_object(parent_id).and_then(Object::as_dict) else {
+            break;
+        };
+        for (slot, key) in INHERITABLE.iter().enumerate() {
+            if found[slot].is_none() {
+                if let Ok(value) = dict.get(key) {
+                    found[slot] = Some(value.clone());
+                }
+            }
+        }
+        if parent_id == pages_root_id {
+            break;
+        }
+        cursor = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|obj| obj.as_reference().ok());
+    }
+
+    let base_rotate = found[3]
+        .as_ref()
+        .and_then(|obj| match obj {
+            Object::Integer(v) => Some(*v),
+            Object::Real(v) if v.is_finite() => Some(v.round() as i64),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let dict = pdf
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| format!("无法读取 PDF 页面字典：{e}"))?;
+    for (slot, key) in INHERITABLE.iter().enumerate() {
+        if !own_present[slot] {
+            if let Some(value) = found[slot].take() {
+                dict.set(*key, value);
+            }
+        }
+    }
+    Ok(base_rotate)
+}
+
+fn write_bytes_atomically(output: &Path, bytes: &[u8], prefix: &str) -> Result<(), String> {
+    use std::io::Write;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write_error = |e| format!("{prefix}：{e}");
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(write_error)?;
+    temp.write_all(bytes).map_err(write_error)?;
+    temp.persist(output).map_err(|e| write_error(e.error))?;
+    Ok(())
+}
+
 pub fn save_ofd(
     doc: &Document,
     source: &Path,
     output: &Path,
-    pages: &BTreeSet<u32>,
+    pages: &[ExportPage],
 ) -> Result<(), String> {
     check_destination(source, output)?;
     let Document::Ofd(ofd, page_info) = doc else {
         return Err("当前文档无法导出为 OFD".into());
     };
-    crate::ofd_subset::extract(ofd, page_info, pages)?
-        .save(output)
-        .map_err(|e| format!("无法写入 OFD：{e}"))
+    let subset = crate::ofd_subset::extract(ofd, page_info, pages)?;
+    let bytes = subset
+        .to_bytes()
+        .map_err(|e| format!("无法生成 OFD：{e}"))?;
+    write_bytes_atomically(output, &bytes, "无法写入 OFD")
 }
 
 fn check_destination(source: &Path, output: &Path) -> Result<(), String> {
@@ -110,6 +275,15 @@ mod tests {
         doc
     }
 
+    fn plain_pages(nums: &[u32]) -> Vec<ExportPage> {
+        nums.iter()
+            .map(|&source_page| ExportPage {
+                source_page,
+                rotation: Rotation::Deg0,
+            })
+            .collect()
+    }
+
     #[test]
     fn page_ranges_are_sorted_deduplicated_and_checked() {
         assert_eq!(parse_pages("5，3 ～ 1、2", 5).unwrap(), [1, 2, 3, 5].into());
@@ -119,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn export_preserves_selected_page_geometry_for_both_source_formats() {
+    fn export_preserves_custom_order_and_rotation_for_both_source_formats() {
         let dir = tempfile::tempdir().unwrap();
         let sample = sample_ofd();
         let reference = dir.path().join("reference.pdf");
@@ -150,18 +324,36 @@ mod tests {
             let preview = doc.render(0, dpi).unwrap();
             assert!((798..=801).contains(&preview.width));
             assert!((1498..=1501).contains(&preview.height));
-            let pages = parse_pages("3,1", doc.page_count()).unwrap();
+
+            // Reorder: page 3 (120x150) rotated 90 CW -> 150x120, followed by page 1 (80x150) unrotated.
+            let pages = vec![
+                ExportPage {
+                    source_page: 3,
+                    rotation: Rotation::Deg90,
+                },
+                ExportPage {
+                    source_page: 1,
+                    rotation: Rotation::Deg0,
+                },
+            ];
             save_pdf(&doc, &source, &target, &pages).unwrap();
             let output = Document::open(&target).unwrap();
             assert_eq!(output.page_count(), 2);
-            for (index, selected) in [0, 2].into_iter().enumerate() {
-                let actual = output.render(index, 72.0).unwrap();
-                let expected = reference.render(selected, 72.0).unwrap();
-                assert_eq!(
-                    (actual.width, actual.height),
-                    (expected.width, expected.height)
-                );
-            }
+
+            let first = output.render(0, 72.0).unwrap();
+            let expected_third = reference.render(2, 72.0).unwrap();
+            assert_eq!(
+                (first.width, first.height),
+                (expected_third.height, expected_third.width),
+                "{name}: page 3 rotated 90 should swap width and height"
+            );
+
+            let second = output.render(1, 72.0).unwrap();
+            let expected_first = reference.render(0, 72.0).unwrap();
+            assert_eq!(
+                (second.width, second.height),
+                (expected_first.width, expected_first.height)
+            );
             assert_eq!(std::fs::read(&source).unwrap(), bytes);
 
             let alias = dir.path().join(format!("alias-{name}"));
@@ -169,6 +361,43 @@ mod tests {
             assert!(save_pdf(&doc, &source, &alias, &pages).is_err());
             assert_eq!(std::fs::read(&source).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn native_ofd_supports_reorder_and_rigid_rotation() {
+        use image::ImageEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.ofd");
+        let target = dir.path().join("reordered_rotated.ofd");
+        let mut original = ofdrw::OfdDocument::new();
+        for (width, color) in [(80.0, [255, 0, 0]), (100.0, [0, 255, 0])] {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&color, 1, 1, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            original.add_image_page(&png, "PNG", width, 150.0).unwrap();
+        }
+        original.save(&source).unwrap();
+        let input = Document::open(&source).unwrap();
+        let selected = vec![
+            ExportPage {
+                source_page: 2,
+                rotation: Rotation::Deg90,
+            },
+            ExportPage {
+                source_page: 1,
+                rotation: Rotation::Deg0,
+            },
+        ];
+        save_ofd(&input, &source, &target, &selected).unwrap();
+        let subset = ofdrw::OfdDocument::open(&target).unwrap();
+        assert!(subset.validate_references().unwrap().is_empty());
+        let out_pages = subset.pages().unwrap();
+        assert_eq!(out_pages.len(), 2);
+        // Page 2 (100x150) rotated 90 CW -> 150x100, placed first
+        assert_eq!(out_pages[0].physical_box, Some([0.0, 0.0, 150.0, 100.0]));
+        // Page 1 (80x150) unrotated, placed second
+        assert_eq!(out_pages[1].physical_box, Some([0.0, 0.0, 80.0, 150.0]));
     }
 
     #[test]
@@ -190,7 +419,7 @@ mod tests {
             .unwrap();
         original.save(&source).unwrap();
         let input = Document::open(&source).unwrap();
-        let selected = [2].into();
+        let selected = plain_pages(&[2]);
         save_ofd(&input, &source, &target, &selected).unwrap();
         assert!(save_ofd(&input, &source, &source, &selected).is_err());
         let subset = ofdrw::OfdDocument::open(&target).unwrap();
@@ -213,7 +442,7 @@ mod tests {
         let body = original.append_document_body().unwrap();
         original.append_blank_page(body, 120.0, 150.0).unwrap();
         let pages = original.pages().unwrap();
-        let subset = crate::ofd_subset::extract(&original, &pages, &[2].into()).unwrap();
+        let subset = crate::ofd_subset::extract(&original, &pages, &plain_pages(&[2])).unwrap();
         let actual = subset.pages().unwrap();
         assert_eq!(actual.len(), 1);
         assert_eq!(actual[0].path, pages[1].path);
@@ -248,7 +477,7 @@ mod tests {
             &Document::open(&source).unwrap(),
             &source,
             &target,
-            &[2].into(),
+            &plain_pages(&[2]),
         )
         .unwrap();
         let subset = ofdrw::OfdDocument::open(&target).unwrap();
@@ -310,7 +539,7 @@ mod tests {
         let info = original.annotations().unwrap();
         let path = &info[0].source_path;
 
-        let subset = crate::ofd_subset::extract(&original, &pages, &[1].into()).unwrap();
+        let subset = crate::ofd_subset::extract(&original, &pages, &plain_pages(&[1])).unwrap();
         let bookmarks = subset.bookmarks().unwrap();
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks[0].name, "kept");

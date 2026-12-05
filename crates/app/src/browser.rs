@@ -1,17 +1,22 @@
-//! 缩略图优先请求可见页，按文档版本丢弃旧的结果。
+//! 缩略图优先请求可见页，按文档版本丢弃旧的结果，并管理选页、旋转、拖拽排序与撤销。
 
-use crate::{document::PreviewSize, grid::Grid, pages::PageList, thumbnails};
+use crate::{
+    document::PreviewSize,
+    grid::Grid,
+    pages::{ExportPage, PageList, Rotation},
+    thumbnails,
+};
 use crate::{screen_preview::Screen, Job, MainWindow, ScreenPreview, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
     winit::{
         event::{ElementState, WindowEvent},
-        keyboard::{Key, NamedKey},
+        keyboard::{Key, ModifiersState, NamedKey},
     },
     EventResult, WinitWindowAccessor,
 };
-use slint::{ComponentHandle, Image, Model, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -31,18 +36,92 @@ const SCROLL_IDLE: Duration = Duration::from_millis(180);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 
 struct CachedThumbnail {
-    index: usize,
+    source_index: usize,
     edge: u32,
     image: Option<Image>,
+    rotated: Option<(Rotation, Image)>,
 }
 
 impl CachedThumbnail {
     fn bytes(&self) -> usize {
-        self.image.as_ref().map_or(0, |image| {
-            let size = image.size();
-            size.width as usize * size.height as usize * 3
-        })
+        let base = self.image.as_ref().map_or(0, image_rgb_bytes);
+        let rot = self
+            .rotated
+            .as_ref()
+            .map_or(0, |(_, img)| image_rgb_bytes(img));
+        base + rot
     }
+
+    fn image_for(&mut self, rotation: Rotation) -> Option<Image> {
+        let base = self.image.as_ref()?;
+        if rotation == Rotation::Deg0 {
+            return Some(base.clone());
+        }
+        if let Some((cached_rot, img)) = &self.rotated {
+            if *cached_rot == rotation {
+                return Some(img.clone());
+            }
+        }
+        let rotated = rotate_slint_image(base, rotation);
+        self.rotated = Some((rotation, rotated.clone()));
+        Some(rotated)
+    }
+}
+
+fn image_rgb_bytes(image: &Image) -> usize {
+    let size = image.size();
+    size.width as usize * size.height as usize * 3
+}
+
+fn rotate_slint_image(image: &Image, rotation: Rotation) -> Image {
+    if rotation == Rotation::Deg0 {
+        return image.clone();
+    }
+    let Some(src) = image.to_rgb8() else {
+        return image.clone();
+    };
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    if w == 0 || h == 0 {
+        return image.clone();
+    }
+    let pixels = src.as_slice();
+    let rotated = match rotation {
+        Rotation::Deg0 => src,
+        Rotation::Deg90 => {
+            let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(h as u32, w as u32);
+            let dst = out.make_mut_slice();
+            for y in 0..h {
+                let row = y * w;
+                let nx = h - 1 - y;
+                for x in 0..w {
+                    dst[x * h + nx] = pixels[row + x];
+                }
+            }
+            out
+        }
+        Rotation::Deg180 => {
+            let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
+            let dst = out.make_mut_slice();
+            let total = w * h;
+            for (i, &px) in pixels.iter().enumerate() {
+                dst[total - 1 - i] = px;
+            }
+            out
+        }
+        Rotation::Deg270 => {
+            let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(h as u32, w as u32);
+            let dst = out.make_mut_slice();
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    dst[(w - 1 - x) * h + y] = pixels[row + x];
+                }
+            }
+            out
+        }
+    };
+    Image::from_rgb8(rotated)
 }
 
 #[derive(Clone, Copy)]
@@ -52,10 +131,18 @@ struct ThumbnailRequest {
 
 #[derive(Clone, Copy)]
 struct Anchor {
-    index: usize,
+    slot: usize,
+    source_index: usize,
+    rotation: Rotation,
     x: f32,
     y: f32,
     paper: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragState {
+    from: usize,
+    target: Option<(usize, bool)>,
 }
 
 #[derive(Default)]
@@ -65,10 +152,35 @@ struct State {
     cache: VecDeque<CachedThumbnail>,
     pending: BTreeMap<(i32, usize), ThumbnailRequest>,
     preview_pending: Option<i32>,
-    ratios: Vec<f32>,
+    source_ratios: Vec<f32>,
     grid: Option<Grid>,
     is_ofd: bool,
     thumbnail_times: VecDeque<i32>,
+    drag: Option<DragState>,
+}
+
+impl State {
+    fn ratio_for_slot(&self, slot: usize) -> f32 {
+        let Some(page) = self.pages.entries.get(slot) else {
+            return std::f32::consts::SQRT_2;
+        };
+        let raw = self
+            .source_ratios
+            .get(page.source_index)
+            .copied()
+            .unwrap_or(std::f32::consts::SQRT_2);
+        if page.rotation.swaps_axes() && raw > 0.0 {
+            1.0 / raw
+        } else {
+            raw
+        }
+    }
+
+    fn effective_ratios(&self) -> Vec<f32> {
+        (0..self.pages.entries.len())
+            .map(|slot| self.ratio_for_slot(slot))
+            .collect()
+    }
 }
 
 pub struct Browser {
@@ -81,7 +193,8 @@ pub struct Browser {
     preview_id: Cell<i32>,
     screen_preview: RefCell<Option<ScreenPreview>>,
     preview_screen: RefCell<Option<Screen>>,
-    preview_needed: Cell<Option<(usize, PreviewSize)>>,
+    preview_needed: Cell<Option<(usize, PreviewSize, Rotation)>>,
+    modifiers: Cell<ModifiersState>,
     dismiss_timer: Timer,
     hover_timer: Timer,
     scroll_timer: Timer,
@@ -102,6 +215,7 @@ impl Browser {
             screen_preview: RefCell::default(),
             preview_screen: RefCell::default(),
             preview_needed: Cell::default(),
+            modifiers: Cell::new(ModifiersState::empty()),
             dismiss_timer: Timer::default(),
             hover_timer: Timer::default(),
             scroll_timer: Timer::default(),
@@ -115,55 +229,130 @@ impl Browser {
             let mut state = view.state.borrow_mut();
             state.revision = revision;
             state.pages = PageList::new(ratios.row_count());
-            state.ratios = ratios.iter().collect();
+            state.source_ratios = ratios.iter().collect();
             state.grid = None;
+            state.drag = None;
             state.is_ofd = is_ofd;
             state.cache.clear();
             state.thumbnail_times.clear();
+            drop(state);
             if let Some(window) = view.window.upgrade() {
                 window.set_thumbnail_report("".into());
+                view.sync_page_meta(&window);
             }
         });
+
         let view = Rc::clone(&browser);
         window.on_thumbnail_window_changed(move || view.refresh());
+
         let view = Rc::clone(&browser);
         window.on_grid_moved(move || view.grid_moved());
+
         let view = Rc::clone(&browser);
-        window.on_hover_thumbnail(move |index, inside, x, y, paper| {
+        window.on_hover_thumbnail(move |slot, inside, x, y, paper| {
+            let slot = slot as usize;
+            let page_info = {
+                let state = view.state.borrow();
+                if state.drag.is_some() {
+                    return;
+                }
+                state
+                    .pages
+                    .entries
+                    .get(slot)
+                    .map(|p| (p.source_index, p.rotation))
+            };
+            let Some((source_index, rotation)) = page_info else {
+                if !inside {
+                    view.cancel_preview();
+                }
+                return;
+            };
             let anchor = Anchor {
-                index: index as usize,
+                slot,
+                source_index,
+                rotation,
                 x,
                 y,
                 paper: [paper.left, paper.top, paper.right, paper.bottom],
             };
             view.hover(anchor, inside);
         });
+
         let view = Rc::clone(&browser);
         window.on_cancel_preview(move || view.cancel_preview());
+
         let view = Rc::downgrade(&browser);
         window.window().on_winit_window_event(move |_, event| {
             let Some(view) = view.upgrade() else {
                 return EventResult::Propagate;
             };
-            if view.hovered.get().is_none() {
-                return EventResult::Propagate;
-            }
             match event {
-                WindowEvent::KeyboardInput { event, .. }
-                    if event.state.is_pressed()
-                        && event.logical_key == Key::Named(NamedKey::Escape) =>
-                {
-                    view.dismiss_preview();
-                    return EventResult::PreventDefault;
+                WindowEvent::ModifiersChanged(mods) => {
+                    view.modifiers.set(mods.state());
+                    return EventResult::Propagate;
                 }
-                WindowEvent::Focused(false) => view.dismiss_if_inactive(),
-                WindowEvent::MouseWheel { .. } => view.dismiss_preview(),
+                WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        if view.state.borrow().drag.is_some() {
+                            view.state.borrow_mut().drag = None;
+                            view.refresh();
+                            return EventResult::PreventDefault;
+                        }
+                        if view.hovered.get().is_some() {
+                            view.dismiss_preview();
+                            return EventResult::PreventDefault;
+                        }
+                    }
+                    let mods = view.modifiers.get();
+                    #[cfg(target_os = "macos")]
+                    let primary = mods.super_key() && !mods.control_key() && !mods.alt_key();
+                    #[cfg(not(target_os = "macos"))]
+                    let primary = mods.control_key() && !mods.super_key() && !mods.alt_key();
+                    if primary {
+                        let can_handle = view
+                            .window
+                            .upgrade()
+                            .is_some_and(|w| !w.get_busy() && !w.get_range_input_focused());
+                        if can_handle {
+                            if let Key::Character(ch) = &event.logical_key {
+                                match ch.to_ascii_lowercase().as_str() {
+                                    "z" if mods.shift_key() => {
+                                        view.do_redo();
+                                        return EventResult::PreventDefault;
+                                    }
+                                    "z" => {
+                                        view.do_undo();
+                                        return EventResult::PreventDefault;
+                                    }
+                                    "y" => {
+                                        view.do_redo();
+                                        return EventResult::PreventDefault;
+                                    }
+                                    "a" => {
+                                        view.state.borrow_mut().pages.select_all(true);
+                                        view.selection_changed();
+                                        return EventResult::PreventDefault;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::Focused(false) if view.hovered.get().is_some() => {
+                    view.dismiss_if_inactive();
+                }
+                WindowEvent::MouseWheel { .. } if view.hovered.get().is_some() => {
+                    view.dismiss_preview();
+                }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     ..
                 }
                 | WindowEvent::Touch(_)
-                    if view.screen_preview.borrow().is_none()
+                    if view.hovered.get().is_some()
+                        && view.screen_preview.borrow().is_none()
                         && !view
                             .window
                             .upgrade()
@@ -175,6 +364,7 @@ impl Browser {
             }
             EventResult::Propagate
         });
+
         let view = Rc::downgrade(&browser);
         window.window().on_close_requested(move || {
             if let Some(view) = view.upgrade() {
@@ -182,8 +372,9 @@ impl Browser {
             }
             slint::CloseRequestResponse::HideWindow
         });
+
         let view = Rc::clone(&browser);
-        window.on_preview_ready(move |revision, index, hover_id, image, error| {
+        window.on_preview_ready(move |revision, source_index, hover_id, image, error| {
             let current = {
                 let mut state = view.state.borrow_mut();
                 if state.preview_pending != Some(hover_id) {
@@ -198,31 +389,33 @@ impl Browser {
                     && view
                         .hovered
                         .get()
-                        .is_some_and(|anchor| anchor.index == index as usize)
+                        .is_some_and(|anchor| anchor.source_index == source_index as usize)
                 {
                     view.present_preview(&window, image, error);
                 }
                 view.request_preview(&window);
             }
         });
+
         let view = Rc::clone(&browser);
-        window.on_thumbnail_ready(move |revision, index, image, loaded, elapsed| {
+        window.on_thumbnail_ready(move |revision, source_index, image, loaded, elapsed| {
             let stats = {
                 let mut state = view.state.borrow_mut();
-                let index = index as usize;
-                let request = state.pending.remove(&(revision, index));
+                let source_index = source_index as usize;
+                let request = state.pending.remove(&(revision, source_index));
                 if let Some(request) = request.filter(|_| revision == state.revision) {
                     let old_image = state
                         .cache
                         .iter()
-                        .position(|cached| cached.index == index)
+                        .position(|cached| cached.source_index == source_index)
                         .and_then(|offset| state.cache.remove(offset))
                         .and_then(|cached| cached.image);
                     let image = if loaded { Some(image) } else { old_image };
                     state.cache.push_back(CachedThumbnail {
-                        index,
+                        source_index,
                         edge: request.edge,
                         image,
+                        rotated: None,
                     });
                     if loaded {
                         state.thumbnail_times.push_back(elapsed);
@@ -249,24 +442,146 @@ impl Browser {
             }
             view.refresh();
         });
+
         let view = Rc::clone(&browser);
-        window.on_toggle_page(move |index| {
-            if let Some(page) = view
+        window.on_toggle_page(move |slot| {
+            let shift = view.modifiers.get().shift_key();
+            view.state.borrow_mut().pages.toggle_at(slot as usize, shift);
+            view.selection_changed();
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_rotate_page(move |slot, clockwise| {
+            view.cancel_preview();
+            let changed = view
                 .state
                 .borrow_mut()
                 .pages
-                .entries
-                .get_mut(index as usize)
-            {
-                page.selected = !page.selected;
+                .rotate_at(slot as usize, clockwise);
+            if changed {
+                view.layout_mutated(if clockwise {
+                    "已顺时针旋转 90°"
+                } else {
+                    "已逆时针旋转 90°"
+                });
             }
-            view.selection_changed();
         });
+
+        let view = Rc::clone(&browser);
+        window.on_rotate_selected(move |clockwise| {
+            view.cancel_preview();
+            let count = view.state.borrow_mut().pages.rotate_selected(clockwise);
+            if count > 0 {
+                let dir = if clockwise { "顺时针" } else { "逆时针" };
+                view.layout_mutated(&format!("已将 {count} 页{dir}旋转 90°"));
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_remove_selected(move || {
+            view.cancel_preview();
+            let count = view.state.borrow_mut().pages.remove_selected();
+            if count > 0 {
+                view.layout_mutated(&format!("已移除 {count} 页（可点「撤销」恢复）"));
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_undo(move || view.do_undo());
+
+        let view = Rc::clone(&browser);
+        window.on_redo(move || view.do_redo());
+
+        let view = Rc::clone(&browser);
+        window.on_reset_pages(move || {
+            view.cancel_preview();
+            if view.state.borrow_mut().pages.reset() {
+                view.layout_mutated("已还原原始页序与方向");
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_drag_start(move |slot| {
+            view.cancel_preview();
+            let mut state = view.state.borrow_mut();
+            let slot = slot as usize;
+            if slot < state.pages.entries.len() {
+                state.drag = Some(DragState {
+                    from: slot,
+                    target: None,
+                });
+            }
+            drop(state);
+            view.refresh();
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_drag_move(move |slot, mouse_x, mouse_y| {
+            let Some(window) = view.window.upgrade() else {
+                return;
+            };
+            let rel_x = mouse_x - window.get_grid_origin_x();
+            let content_y = (mouse_y - window.get_grid_origin_y()) + window.get_grid_scroll_top();
+            let col_width = window.get_grid_column_width();
+            let changed = {
+                let mut state = view.state.borrow_mut();
+                let count = state.pages.entries.len();
+                let hit = state
+                    .grid
+                    .as_ref()
+                    .and_then(|g| g.hit_test(rel_x, content_y, col_width, count));
+                let drag = state.drag.get_or_insert(DragState {
+                    from: slot as usize,
+                    target: None,
+                });
+                let filtered = hit.filter(|&(target, after)| {
+                    drop_destination(drag.from, target, after, count) != drag.from
+                });
+                if drag.target != filtered {
+                    drag.target = filtered;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                view.refresh();
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_drag_end(move |slot| {
+            let moved = {
+                let mut state = view.state.borrow_mut();
+                let drag = state.drag.take();
+                if slot < 0 {
+                    None
+                } else if let Some(DragState {
+                    from,
+                    target: Some((target, after)),
+                }) = drag
+                {
+                    let count = state.pages.entries.len();
+                    let dest = drop_destination(from, target, after, count);
+                    state.pages.move_page(from, dest).then_some((from, dest))
+                } else {
+                    None
+                }
+            };
+            if let Some((from, dest)) = moved {
+                view.layout_mutated(&format!(
+                    "已将第 {} 页移至第 {} 位",
+                    from + 1,
+                    dest + 1
+                ));
+            } else {
+                view.refresh();
+            }
+        });
+
         let view = Rc::clone(&browser);
         window.on_select_all(move |selected| {
-            for page in &mut view.state.borrow_mut().pages.entries {
-                page.selected = selected;
-            }
+            view.state.borrow_mut().pages.select_all(selected);
             if !selected {
                 if let Some(window) = view.window.upgrade() {
                     window.set_page_ranges("".into());
@@ -274,13 +589,13 @@ impl Browser {
             }
             view.selection_changed();
         });
+
         let view = Rc::clone(&browser);
         window.on_invert_selection(move || {
-            for page in &mut view.state.borrow_mut().pages.entries {
-                page.selected = !page.selected;
-            }
+            view.state.borrow_mut().pages.invert_selection();
             view.selection_changed();
         });
+
         let view = Rc::clone(&browser);
         window.on_add_page_ranges(move || {
             if let Some(window) = view.window.upgrade() {
@@ -291,7 +606,40 @@ impl Browser {
                 }
             }
         });
+
         browser
+    }
+
+    fn do_undo(&self) {
+        self.cancel_preview();
+        if self.state.borrow_mut().pages.undo() {
+            self.layout_mutated("已撤销上一步整理操作");
+        }
+    }
+
+    fn do_redo(&self) {
+        self.cancel_preview();
+        if self.state.borrow_mut().pages.redo() {
+            self.layout_mutated("已重做整理操作");
+        }
+    }
+
+    fn layout_mutated(&self, status: &str) {
+        self.state.borrow_mut().grid = None;
+        if let Some(window) = self.window.upgrade() {
+            self.sync_page_meta(&window);
+            window.set_status(status.into());
+        }
+        self.refresh();
+    }
+
+    fn sync_page_meta(&self, window: &MainWindow) {
+        let state = self.state.borrow();
+        window.set_page_count(state.pages.entries.len() as i32);
+        window.set_selected_count(state.pages.selected_count() as i32);
+        window.set_can_undo(state.pages.can_undo());
+        window.set_can_redo(state.pages.can_redo());
+        window.set_pages_modified(state.pages.is_modified());
     }
 
     fn grid_moved(self: &Rc<Self>) {
@@ -310,11 +658,11 @@ impl Browser {
     }
 
     fn hover(self: &Rc<Self>, anchor: Anchor, inside: bool) {
-        if let Some((index, reentered)) = self.blocked_hover.get() {
-            if anchor.index == index {
+        if let Some((slot, reentered)) = self.blocked_hover.get() {
+            if anchor.slot == slot {
                 // 关闭独立预览时，系统会把静止的鼠标重新送入主窗。
                 if inside {
-                    self.blocked_hover.set(Some((index, true)));
+                    self.blocked_hover.set(Some((slot, true)));
                 } else if reentered {
                     self.blocked_hover.set(None);
                 }
@@ -327,7 +675,7 @@ impl Browser {
         let same_page = self
             .hovered
             .get()
-            .is_some_and(|old| old.index == anchor.index);
+            .is_some_and(|old| old.slot == anchor.slot && old.rotation == anchor.rotation);
         if !inside {
             if same_page {
                 self.cancel_preview();
@@ -378,7 +726,7 @@ impl Browser {
                 .start(TimerMode::SingleShot, Duration::ZERO, move || {
                     if let Some(view) = view.upgrade() {
                         if let Some(anchor) = view.hovered.get() {
-                            view.blocked_hover.set(Some((anchor.index, false)));
+                            view.blocked_hover.set(Some((anchor.slot, false)));
                         }
                         view.cancel_preview();
                     }
@@ -421,6 +769,7 @@ impl Browser {
         };
         if window.get_busy()
             || self.scroll_timer.running()
+            || self.state.borrow().drag.is_some()
             || window
                 .window()
                 .with_winit_window(|native| native.has_focus())
@@ -429,15 +778,16 @@ impl Browser {
             return;
         }
         let (ratio, thumbnail) = {
-            let state = self.state.borrow();
-            let Some(&ratio) = state.ratios.get(anchor.index) else {
+            let mut state = self.state.borrow_mut();
+            if anchor.slot >= state.pages.entries.len() {
                 return;
-            };
+            }
+            let ratio = state.ratio_for_slot(anchor.slot);
             let thumbnail = state
                 .cache
-                .iter()
-                .find(|cached| cached.index == anchor.index)
-                .and_then(|cached| cached.image.clone());
+                .iter_mut()
+                .find(|cached| cached.source_index == anchor.source_index)
+                .and_then(|cached| cached.image_for(anchor.rotation));
             (ratio, thumbnail)
         };
         let [left, top, right, bottom] = anchor.paper;
@@ -465,19 +815,26 @@ impl Browser {
                 window.window().scale_factor(),
             )
         };
-        self.preview_needed.set(Some((anchor.index, size)));
+        self.preview_needed
+            .set(Some((anchor.source_index, size, anchor.rotation)));
         self.request_preview(&window);
     }
 
     fn request_preview(&self, window: &MainWindow) {
-        if let Some((index, size)) = self.preview_needed.get() {
+        if let Some((source_index, size, rotation)) = self.preview_needed.get() {
             let mut state = self.state.borrow_mut();
             if state.preview_pending.is_none() && !window.get_busy() {
                 self.preview_needed.set(None);
                 let hover_id = self.preview_id.get();
                 if self
                     .worker
-                    .send(Job::Preview(state.revision, index, size, hover_id))
+                    .send(Job::Preview(
+                        state.revision,
+                        source_index,
+                        size,
+                        hover_id,
+                        rotation,
+                    ))
                     .is_ok()
                 {
                     state.preview_pending = Some(hover_id);
@@ -545,13 +902,13 @@ impl Browser {
         }
     }
 
-    pub fn export_pages(&self, window: &MainWindow) -> Result<BTreeSet<u32>, String> {
+    pub fn export_pages(&self, window: &MainWindow) -> Result<Vec<ExportPage>, String> {
         if !window.get_page_ranges().trim().is_empty() {
             self.add_page_ranges(window)?;
         }
-        let pages = self.state.borrow().pages.selected_pages();
+        let pages = self.state.borrow().pages.export_pages();
         if pages.is_empty() {
-            return Err("请选择要导出的页面".into());
+            return Err("请选择要导出的页面，或先旋转/调整页序".into());
         }
         Ok(pages)
     }
@@ -569,15 +926,7 @@ impl Browser {
 
     fn selection_changed(&self) {
         if let Some(window) = self.window.upgrade() {
-            let count = self
-                .state
-                .borrow()
-                .pages
-                .entries
-                .iter()
-                .filter(|page| page.selected)
-                .count();
-            window.set_selected_count(count as i32);
+            self.sync_page_meta(&window);
             self.refresh();
         }
     }
@@ -588,6 +937,7 @@ impl Browser {
         };
         let (thumbnails, content_height, scroll_target) = {
             let mut state = self.state.borrow_mut();
+            let total = state.pages.entries.len();
             let columns = window.get_grid_columns().max(1) as usize;
             let paper_width = window.get_paper_width().max(1.0);
             let scroll = window.get_grid_scroll_top();
@@ -597,10 +947,11 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|grid| grid.matches(columns, paper_width))
             {
-                let grid = Grid::new(columns, paper_width, &state.ratios);
+                let ratios = state.effective_ratios();
+                let grid = Grid::new(columns, paper_width, &ratios);
                 if let Some(old) = &state.grid {
-                    let page = old.visible(scroll, 1.0, state.ratios.len()).start;
-                    if page < state.ratios.len() && scroll > 0.0 {
+                    let page = old.visible(scroll, 1.0, total).start;
+                    if page < total && scroll > 0.0 {
                         scroll_target = Some(grid.top(page));
                     }
                 }
@@ -612,64 +963,87 @@ impl Browser {
             let visible = grid.visible(
                 scroll_target.unwrap_or(scroll).min(max_scroll),
                 window.get_grid_view_height(),
-                state.ratios.len(),
+                total,
             );
+            let visible_sources: HashSet<usize> = visible
+                .clone()
+                .map(|slot| state.pages.entries[slot].source_index)
+                .collect();
             let capacity = CACHE_PAGES.max(visible.len());
             let mut bytes: usize = state.cache.iter().map(CachedThumbnail::bytes).sum();
             while state.cache.len() > capacity || bytes > CACHE_BYTES {
                 let Some(slot) = state
                     .cache
                     .iter()
-                    .position(|cached| !visible.contains(&cached.index))
+                    .position(|cached| !visible_sources.contains(&cached.source_index))
                 else {
                     break;
                 };
                 bytes -= state.cache.remove(slot).unwrap().bytes();
             }
-            let grid = state.grid.as_ref().unwrap();
             let mut missing = Vec::new();
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
             let visible_range = visible.clone();
-            let thumbnails: Vec<_> = visible
-                .map(|index| {
-                    let page = &state.pages.entries[index];
-                    let paper_height = Grid::paper_height(paper_width, state.ratios[index]);
-                    let edge = thumbnail_edge(paper_width, paper_height, scale);
-                    let result = state.cache.iter().find(|cached| cached.index == index);
-                    match result {
-                        None => missing.push((index, edge)),
-                        Some(cached) if cached.edge < edge => upgrades.push((index, edge)),
-                        _ => {}
+            let drag = state.drag;
+            let mut thumbnails = Vec::with_capacity(visible.len());
+            for slot in visible {
+                let page = state.pages.entries[slot];
+                let ratio = state.ratio_for_slot(slot);
+                let top = state.grid.as_ref().unwrap().top(slot);
+                let paper_height = Grid::paper_height(paper_width, ratio);
+                let edge = thumbnail_edge(paper_width, paper_height, scale);
+                let (ready, failed, image) = match state
+                    .cache
+                    .iter_mut()
+                    .find(|cached| cached.source_index == page.source_index)
+                {
+                    None => {
+                        missing.push((page.source_index, edge));
+                        (false, false, Image::default())
                     }
-                    Thumbnail {
-                        index: index as i32,
-                        top: grid.top(index),
-                        paper_height,
-                        image: result
-                            .and_then(|cached| cached.image.clone())
-                            .unwrap_or_default(),
-                        ready: result.is_some(),
-                        failed: result.is_some_and(|cached| cached.image.is_none()),
-                        selected: page.selected,
+                    Some(cached) => {
+                        if cached.edge < edge {
+                            upgrades.push((page.source_index, edge));
+                        }
+                        let img = cached.image_for(page.rotation);
+                        (true, img.is_none(), img.unwrap_or_default())
                     }
-                })
-                .collect();
+                };
+                thumbnails.push(Thumbnail {
+                    index: slot as i32,
+                    source_page: (page.source_index + 1) as i32,
+                    rotation: page.rotation.degrees(),
+                    top,
+                    paper_height,
+                    image,
+                    ready,
+                    failed,
+                    selected: page.selected,
+                    dragging: drag.is_some_and(|d| d.from == slot),
+                    drop_before: drag.is_some_and(|d| d.target == Some((slot, false))),
+                    drop_after: drag.is_some_and(|d| d.target == Some((slot, true))),
+                });
+            }
             #[cfg(feature = "desktop")]
             let mut prefetch = Vec::new();
             #[cfg(not(feature = "desktop"))]
             let prefetch: Vec<(usize, u32)> = Vec::new();
             #[cfg(feature = "desktop")]
             if missing.is_empty() && upgrades.is_empty() && !visible_range.is_empty() {
-                let total = state.ratios.len();
                 let next_end = (visible_range.end + columns).min(total);
                 let prev_start = visible_range.start.saturating_sub(columns);
-                for index in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
-                    let paper_height = Grid::paper_height(paper_width, state.ratios[index]);
+                for slot in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
+                    let page = state.pages.entries[slot];
+                    let ratio = state.ratio_for_slot(slot);
+                    let paper_height = Grid::paper_height(paper_width, ratio);
                     let edge = thumbnail_edge(paper_width, paper_height, scale);
-                    let cached = state.cache.iter().find(|cached| cached.index == index);
+                    let cached = state
+                        .cache
+                        .iter()
+                        .find(|cached| cached.source_index == page.source_index);
                     if cached.is_none_or(|cached| cached.edge < edge) {
-                        prefetch.push((index, edge));
+                        prefetch.push((page.source_index, edge));
                     }
                 }
             }
@@ -683,7 +1057,7 @@ impl Browser {
                     .filter(|(rev, _)| *rev == revision)
                     .count();
                 let mut available = limit.saturating_sub(active);
-                for (index, edge) in missing
+                for (source_index, edge) in missing
                     .into_iter()
                     .chain(upgrades)
                     .chain(prefetch)
@@ -691,7 +1065,7 @@ impl Browser {
                     if available == 0 {
                         break;
                     }
-                    let key = (revision, index);
+                    let key = (revision, source_index);
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         state.pending.entry(key)
                     {
@@ -751,6 +1125,19 @@ impl Browser {
     }
 }
 
+fn drop_destination(from: usize, target: usize, after: bool, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let insert_idx = if after { target + 1 } else { target };
+    let dest = if from < insert_idx {
+        insert_idx.saturating_sub(1)
+    } else {
+        insert_idx
+    };
+    dest.min(count - 1)
+}
+
 fn thumbnail_edge(width: f32, height: f32, scale: f32) -> u32 {
     let pixels = (width.max(height) * scale).ceil().clamp(192.0, 1024.0) as u32;
     pixels.div_ceil(64) * 64
@@ -796,6 +1183,7 @@ mod tests {
         let ratios = || [std::f32::consts::SQRT_2; 100].into();
         window.invoke_document_opened(1, ratios(), false);
         window.set_page_count(100);
+        window.set_source_page_count(100);
         browser.refresh();
         for expected in 0..limit {
             assert!(
@@ -805,7 +1193,7 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         assert!(window.get_thumbnails().row_count() <= 36);
         update_timers_and_animations();
-        let cursor = slint::LogicalPosition::new(80.0, 150.0);
+        let cursor = slint::LogicalPosition::new(80.0, 200.0);
         window
             .window()
             .dispatch_event(WindowEvent::PointerMoved { position: cursor });
@@ -814,7 +1202,7 @@ mod tests {
         clock.set(HOVER_DELAY);
         update_timers_and_animations();
         assert!(!window.get_preview_visible());
-        let Ok(Job::Preview(1, 0, size, hover_id)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 0, size, hover_id, Rotation::Deg0)) = requests.try_recv() else {
             panic!("悬停后应请求大图");
         };
         assert!(size.height > 600);
@@ -828,7 +1216,7 @@ mod tests {
         let paper = window.get_anchor_paper();
         assert!(window.get_preview_x() > paper.right);
 
-        let moved = slint::LogicalPosition::new(paper.right - 6.0, cursor.y + 50.0);
+        let moved = slint::LogicalPosition::new(paper.right - 6.0, cursor.y + 40.0);
         window
             .window()
             .dispatch_event(WindowEvent::PointerMoved { position: moved });
@@ -850,21 +1238,21 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
 
         window.window().dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(280.0, 150.0),
+            position: slint::LogicalPosition::new(280.0, 200.0),
         });
         update_timers_and_animations();
         assert!(!window.get_preview_visible());
         clock.set(HOVER_DELAY * 3);
         update_timers_and_animations();
         assert!(!window.get_preview_visible());
-        let Ok(Job::Preview(1, 1, _, hover_id)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 1, _, hover_id, Rotation::Deg0)) = requests.try_recv() else {
             panic!("换页后应请求新大图");
         };
 
         window
             .window()
             .dispatch_event(WindowEvent::PointerScrolled {
-                position: slint::LogicalPosition::new(100.0, 150.0),
+                position: slint::LogicalPosition::new(100.0, 200.0),
                 delta_x: 0.0,
                 delta_y: -3000.0,
             });
@@ -939,14 +1327,15 @@ mod tests {
         let browser = Browser::connect(&window, sender);
         window.invoke_document_opened(1, [1.4].into(), false);
         window.set_page_count(1);
+        window.set_source_page_count(1);
         browser.refresh();
         assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
         update_timers_and_animations();
 
-        window.invoke_hover_thumbnail(0, true, 80.0, 150.0, ThumbnailBounds::default());
+        window.invoke_hover_thumbnail(0, true, 80.0, 200.0, ThumbnailBounds::default());
         clock.set(HOVER_DELAY);
         update_timers_and_animations();
-        let Ok(Job::Preview(1, 0, _, hover_id)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0)) = requests.try_recv() else {
             panic!("还没有缩略图时应在后台请求大图");
         };
         assert!(!window.get_preview_visible());
@@ -956,7 +1345,7 @@ mod tests {
         let image = Image::from_rgba8(slint::SharedPixelBuffer::new(80, 120));
         window.invoke_preview_ready(1, 0, hover_id, image, "".into());
         assert!(!window.get_preview_visible());
-        window.invoke_hover_thumbnail(0, true, 80.0, 150.0, ThumbnailBounds::default());
+        window.invoke_hover_thumbnail(0, true, 80.0, 200.0, ThumbnailBounds::default());
         clock.set(HOVER_DELAY * 2);
         update_timers_and_animations();
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -970,6 +1359,7 @@ mod tests {
         update_timers_and_animations();
         window.invoke_document_opened(1, [std::f32::consts::SQRT_2; 3].into(), true);
         window.set_page_count(3);
+        window.set_source_page_count(3);
         browser.refresh();
         let old = Image::from_rgb8(slint::SharedPixelBuffer::new(64, 90));
         let mut old_edge = 0;
@@ -1010,5 +1400,51 @@ mod tests {
                 .width,
             320
         );
+    }
+
+    #[test]
+    fn rotating_and_reordering_reuses_cached_thumbnails_without_rerendering() {
+        let (window, _clock) = test_window();
+        let (sender, requests) = channel();
+        let browser = Browser::connect(&window, sender);
+        update_timers_and_animations();
+        window.invoke_document_opened(1, [1.5, 1.5, 1.5].into(), false);
+        window.set_page_count(3);
+        window.set_source_page_count(3);
+        browser.refresh();
+
+        let portrait = Image::from_rgb8(slint::SharedPixelBuffer::new(200, 300));
+        for index in 0..3 {
+            assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _)) if page == index));
+            window.invoke_thumbnail_ready(1, index as i32, portrait.clone(), true, 10);
+        }
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+
+        // Rotate slot 0 clockwise: cached portrait 200x300 rotates in-memory to 300x200 without re-requesting render.
+        window.invoke_rotate_page(0, true);
+        let tile0 = window.get_thumbnails().row_data(0).unwrap();
+        assert_eq!(tile0.rotation, 90);
+        assert_eq!(tile0.image.size().width, 300);
+        assert_eq!(tile0.image.size().height, 200);
+        assert!(window.get_can_undo());
+        assert!(window.get_pages_modified());
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+
+        // Drag slot 2 before slot 0.
+        let origin_x = window.get_grid_origin_x();
+        let origin_y = window.get_grid_origin_y();
+        window.invoke_drag_start(2);
+        window.invoke_drag_move(2, origin_x + 10.0, origin_y + 20.0);
+        window.invoke_drag_end(2);
+        assert_eq!(window.get_thumbnails().row_data(0).unwrap().source_page, 3);
+        assert_eq!(window.get_thumbnails().row_data(1).unwrap().source_page, 1);
+        assert_eq!(window.get_thumbnails().row_data(1).unwrap().rotation, 90);
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+
+        // Undo brings slot 0 back to source page 1 rotated 90 deg.
+        window.invoke_undo();
+        assert_eq!(window.get_thumbnails().row_data(0).unwrap().source_page, 1);
+        assert_eq!(window.get_thumbnails().row_data(0).unwrap().rotation, 90);
+        assert!(window.get_can_redo());
     }
 }

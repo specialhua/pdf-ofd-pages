@@ -17,8 +17,9 @@ mod thumbnails;
 mod window_backend;
 
 use document::{Document, PageImage, PreviewSize};
+use pages::{ExportPage, Rotation};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Weak};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -40,9 +41,9 @@ const PREVIEW_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 enum Job {
     Open(PathBuf),
-    Preview(i32, usize, PreviewSize, i32),
+    Preview(i32, usize, PreviewSize, i32, Rotation),
     Thumbnail(i32, usize, u32),
-    Export(PathBuf, BTreeSet<u32>, ExportFormat),
+    Export(PathBuf, Vec<ExportPage>, ExportFormat),
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +162,10 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                             window.set_selected_count(0);
                             window.invoke_reset_thumbnail_scroll();
                             window.set_page_count(count as i32);
+                            window.set_source_page_count(count as i32);
+                            window.set_can_undo(false);
+                            window.set_can_redo(false);
+                            window.set_pages_modified(false);
                             window.set_is_ofd(is_ofd);
                             window.set_report(report.into());
                             window.set_status("".into());
@@ -175,12 +180,12 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                         });
                     }
                 },
-                Job::Preview(request_revision, index, size, hover_id) => {
+                Job::Preview(request_revision, index, size, hover_id, rotation) => {
                     let page = current
                         .as_ref()
                         .filter(|_| revision == request_revision)
                         .ok_or_else(|| "文档已切换".to_owned())
-                        .and_then(|(doc, _)| preview(&mut previews, doc, index, size));
+                        .and_then(|(doc, _)| preview(&mut previews, doc, index, size, rotation));
                     let error = match &page {
                         Ok(pixels) => {
                             let count = current
@@ -318,9 +323,14 @@ fn connect(window: &MainWindow, sender: &Sender<Job>) {
             .unwrap_or_default()
             .to_string_lossy();
         let extension = format.extension();
+        let suffix = if window.get_pages_modified() {
+            "整理"
+        } else {
+            "提取"
+        };
         let picked = rfd::AsyncFileDialog::new()
             .add_filter(extension.to_ascii_uppercase(), &[extension])
-            .set_file_name(format!("{stem}_提取.{extension}"))
+            .set_file_name(format!("{stem}_{suffix}.{extension}"))
             .save_file();
         let _ = slint::spawn_local(async move {
             let path = picked.await.map(|file| file.path().to_owned());
@@ -368,25 +378,83 @@ fn preview(
     doc: &Document,
     index: usize,
     size: PreviewSize,
+    rotation: Rotation,
 ) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
-    let dpi = doc.preview_dpi(index, size)?;
+    let fitted_size = if rotation.swaps_axes() {
+        PreviewSize {
+            width: size.height,
+            height: size.width,
+        }
+    } else {
+        size
+    };
+    let dpi = doc.preview_dpi(index, fitted_size)?;
     let key = (index, dpi.to_bits());
-    if let Some(position) = recent.iter().position(|(old, _)| *old == key) {
+    let base = if let Some(position) = recent.iter().position(|(old, _)| *old == key) {
         let entry = recent.remove(position).unwrap();
         let buffer = entry.1.clone();
         recent.push_back(entry);
-        return Ok(buffer);
-    }
-    let page = doc.render(index, dpi)?;
-    let cacheable = page.rgba.len() <= PREVIEW_CACHE_MAX_BYTES;
-    let buffer = pixel_buffer(page);
-    if cacheable {
-        if recent.len() >= PREVIEW_CACHE_LIMIT {
-            recent.pop_front();
+        buffer
+    } else {
+        let page = doc.render(index, dpi)?;
+        let cacheable = page.rgba.len() <= PREVIEW_CACHE_MAX_BYTES;
+        let buffer = pixel_buffer(page);
+        if cacheable {
+            if recent.len() >= PREVIEW_CACHE_LIMIT {
+                recent.pop_front();
+            }
+            recent.push_back((key, buffer.clone()));
         }
-        recent.push_back((key, buffer.clone()));
+        buffer
+    };
+    Ok(rotate_pixel_buffer(&base, rotation))
+}
+
+fn rotate_pixel_buffer<T: Copy + Default>(
+    src: &SharedPixelBuffer<T>,
+    rotation: Rotation,
+) -> SharedPixelBuffer<T> {
+    if rotation == Rotation::Deg0 {
+        return src.clone();
     }
-    Ok(buffer)
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let pixels = src.as_slice();
+    match rotation {
+        Rotation::Deg0 => src.clone(),
+        Rotation::Deg90 => {
+            let mut out = SharedPixelBuffer::<T>::new(h as u32, w as u32);
+            let dst = out.make_mut_slice();
+            for y in 0..h {
+                let row = y * w;
+                let nx = h - 1 - y;
+                for x in 0..w {
+                    dst[x * h + nx] = pixels[row + x];
+                }
+            }
+            out
+        }
+        Rotation::Deg180 => {
+            let mut out = SharedPixelBuffer::<T>::new(w as u32, h as u32);
+            let dst = out.make_mut_slice();
+            let total = w * h;
+            for (i, &px) in pixels.iter().enumerate() {
+                dst[total - 1 - i] = px;
+            }
+            out
+        }
+        Rotation::Deg270 => {
+            let mut out = SharedPixelBuffer::<T>::new(h as u32, w as u32);
+            let dst = out.make_mut_slice();
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    dst[(w - 1 - x) * h + y] = pixels[row + x];
+                }
+            }
+            out
+        }
+    }
 }
 
 #[cfg(test)]

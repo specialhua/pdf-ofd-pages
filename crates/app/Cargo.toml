@@ -1,6 +1,6 @@
 [package]
 name = "pdf-ofd-pages"
-version = "2.0.0-alpha.12"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -13,7 +13,7 @@ desktop = ["slint/renderer-femtovg"]
 compat = []
 
 [dependencies]
-ofdrw = { git = "https://github.com/specialhua/ofdrw-rs", rev = "1dea66e772841b12d831c448f032c73dc0dda080" }
+ofdrw = { git = "https://github.com/specialhua/ofdrw-rs", rev = "963ea4d5ea81854e1570dcf01a936f01a14f22a9" }
 hayro = "0.9.0"
 fontdb = "0.24.0"
 image = { version = "0.25", default-features = false, features = ["png"] }

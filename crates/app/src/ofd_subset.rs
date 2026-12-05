@@ -1,5 +1,6 @@
 //! 按所选页面的引用重建原生 OFD 包。
 
+use crate::pages::{ExportPage, Rotation};
 use ofdrw::{OfdDocument, PageInfo};
 use roxmltree::{Document, Node, NodeId};
 use std::borrow::Cow;
@@ -11,11 +12,36 @@ type Ids = BTreeSet<u64>;
 pub fn extract(
     source: &OfdDocument,
     pages: &[PageInfo],
-    selected: &BTreeSet<u32>,
+    selected: &[ExportPage],
 ) -> Result<OfdDocument, String> {
-    if selected.is_empty() || selected.iter().any(|&n| n == 0 || n as usize > pages.len()) {
+    if selected.is_empty()
+        || selected
+            .iter()
+            .any(|p| p.source_page == 0 || p.source_page as usize > pages.len())
+    {
         return Err("所选页码超出范围".into());
     }
+    let mut seen_pages = HashSet::with_capacity(selected.len());
+    let mut body_order: Vec<(usize, Vec<u64>)> = Vec::new();
+    let mut seen_bodies = BTreeSet::new();
+    for item in selected {
+        if !seen_pages.insert(item.source_page) {
+            return Err("原生 OFD 导出暂不支持重复页，请导出为 PDF".into());
+        }
+        let info = &pages[item.source_page as usize - 1];
+        let page_id = parse_id(&info.id)?;
+        if let Some((last_body, ids)) = body_order.last_mut() {
+            if *last_body == info.document_index {
+                ids.push(page_id);
+                continue;
+            }
+        }
+        if !seen_bodies.insert(info.document_index) {
+            return Err("跨多个 OFD 文档体交错重排暂不支持原生 OFD 导出，请导出为 PDF".into());
+        }
+        body_order.push((info.document_index, vec![page_id]));
+    }
+
     let mut archive = Archive::new(source)?;
     if archive.names.contains_key("ofdentries.xml")
         || !source.signatures().map_err(|e| e.to_string())?.is_empty()
@@ -25,24 +51,20 @@ pub fn extract(
 
     let main = source_xml(source, "OFD.xml")?;
     let manifest = parse(main)?;
-    let mut remove = Vec::new();
-    for (index, body) in manifest
+    let body_map: BTreeMap<usize, &[u64]> = body_order
+        .iter()
+        .map(|(doc_idx, ids)| (*doc_idx, ids.as_slice()))
+        .collect();
+    let doc_bodies: Vec<Node<'_, '_>> = manifest
         .root_element()
         .children()
         .filter(|node| is(*node, "DocBody"))
-        .enumerate()
-    {
-        let page_ids = pages
-            .iter()
-            .filter(|page| {
-                page.document_index == index && selected.contains(&((page.index + 1) as u32))
-            })
-            .map(|page| parse_id(&page.id))
-            .collect::<Result<Ids, _>>()?;
-        if page_ids.is_empty() {
-            remove.push(body.range());
+        .collect();
+    let mut kept_body_xml: BTreeMap<usize, String> = BTreeMap::new();
+    for (index, &body) in doc_bodies.iter().enumerate() {
+        let Some(&ordered_ids) = body_map.get(&index) else {
             continue;
-        }
+        };
         if body
             .children()
             .filter(Node::is_element)
@@ -50,28 +72,51 @@ pub fn extract(
         {
             return Err("原生 OFD 导出暂不支持该文档的历史版本或扩展".into());
         }
+        let mut body_remove = Vec::new();
         if let Some(info) = child(body, "DocInfo") {
-            remove.extend(
+            body_remove.extend(
                 info.children()
                     .filter(|node| is(*node, "Cover"))
-                    .map(|cover| cover.range()),
+                    .map(|cover| {
+                        (cover.range().start - body.range().start)
+                            ..(cover.range().end - body.range().start)
+                    }),
             );
         }
         let root = archive.resolve("", required_text(body, "DocRoot")?)?;
-        archive.select_body(&root, &page_ids)?;
+        archive.select_body(&root, ordered_ids)?;
+        let body_text = &main[body.range()];
+        kept_body_xml.insert(index, strip(body_text, body_remove));
     }
-    archive.update("OFD.xml", strip(main, remove))?;
-    let result = archive.finish()?;
+    if let (Some(first), Some(last)) = (doc_bodies.first(), doc_bodies.last()) {
+        let mut rebuilt = String::new();
+        for (doc_idx, _) in &body_order {
+            if let Some(fragment) = kept_body_xml.get(doc_idx) {
+                rebuilt.push_str(fragment);
+            }
+        }
+        let updated_main = replace_ranges(main, vec![(first.range().start..last.range().end, rebuilt)]);
+        archive.update("OFD.xml", updated_main)?;
+    }
+
+    let mut result = archive.finish()?;
     let actual = result.pages().map_err(|e| e.to_string())?;
-    let expected = pages
+    let expected = selected
         .iter()
-        .filter(|page| selected.contains(&((page.index + 1) as u32)));
+        .map(|item| &pages[item.source_page as usize - 1]);
     if !actual
         .iter()
         .map(|page| (&page.path, &page.id))
         .eq(expected.map(|page| (&page.path, &page.id)))
     {
         return Err("生成的 OFD 页序校验失败".into());
+    }
+    for (new_idx, item) in selected.iter().enumerate() {
+        if item.rotation != Rotation::Deg0 {
+            result
+                .rotate_page(new_idx, item.rotation.degrees())
+                .map_err(|e| format!("OFD 页面旋转失败：{e}"))?;
+        }
     }
     if let Some(issue) = result
         .validate_references()
@@ -131,7 +176,8 @@ impl<'a> Archive<'a> {
         Ok(())
     }
 
-    fn select_body(&mut self, path: &str, selected: &Ids) -> Result<(), String> {
+    fn select_body(&mut self, path: &str, ordered_selected: &[u64]) -> Result<(), String> {
+        let selected: Ids = ordered_selected.iter().copied().collect();
         let xml = source_xml(self.source, path)?;
         let doc = parse(xml)?;
         let root = doc.root_element();
@@ -159,15 +205,29 @@ impl<'a> Archive<'a> {
         let mut templates = BTreeMap::new();
         let mut excluded = Ids::new();
         let tree = child(root, "Pages").ok_or("OFD 缺少页面清单")?;
-        for page in tree.children().filter(|node| is(*node, "Page")) {
+        let page_nodes: Vec<Node<'_, '_>> = tree.children().filter(|node| is(*node, "Page")).collect();
+        let mut kept_page_slices: BTreeMap<u64, &str> = BTreeMap::new();
+        for &page in &page_nodes {
             let id = node_id(page)?;
             if selected.contains(&id) {
                 content.insert(self.resolve(base, required_attr(page, "BaseLoc")?)?);
+                kept_page_slices.insert(id, &xml[page.range()]);
             } else {
                 excluded.insert(id);
-                remove.push(page.range());
             }
         }
+        let pages_replacement = if let (Some(first), Some(last)) = (page_nodes.first(), page_nodes.last()) {
+            let mut rebuilt = String::new();
+            for id in ordered_selected {
+                let fragment = kept_page_slices
+                    .get(id)
+                    .ok_or_else(|| format!("OFD 缺少所选页面：{id}"))?;
+                rebuilt.push_str(fragment);
+            }
+            Some((first.range().start..last.range().end, rebuilt))
+        } else {
+            None
+        };
         let navigation = Navigation::new(root, excluded, &mut remove);
         navigation.prune_document(root, &mut remove);
 
@@ -273,7 +333,12 @@ impl<'a> Archive<'a> {
         for file in resources {
             self.resources.entry(file).or_default().extend(&used);
         }
-        let mut document = strip(xml, remove);
+        let mut edits: Vec<(Range<usize>, String)> =
+            remove.into_iter().map(|range| (range, String::new())).collect();
+        if let Some(pages_edit) = pages_replacement {
+            edits.push(pages_edit);
+        }
+        let mut document = replace_ranges(xml, edits);
         let parsed = parse(&document)?;
         if let Some(node) = child(parsed.root_element(), "CommonData")
             .and_then(|data| child(data, "MaxUnitID"))
@@ -525,15 +590,28 @@ fn parse(xml: &str) -> Result<Document<'_>, String> {
     Document::parse(xml).map_err(|e| format!("无效的 OFD XML：{e}"))
 }
 
-fn strip(xml: &str, mut ranges: Vec<Range<usize>>) -> String {
-    ranges.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+fn strip(xml: &str, ranges: Vec<Range<usize>>) -> String {
+    replace_ranges(
+        xml,
+        ranges
+            .into_iter()
+            .map(|range| (range, String::new()))
+            .collect(),
+    )
+}
+
+fn replace_ranges(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_unstable_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let mut result = String::with_capacity(xml.len());
     let mut end = 0;
-    for range in ranges {
+    for (range, replacement) in edits {
         if end <= range.start {
             result.push_str(&xml[end..range.start]);
+            result.push_str(&replacement);
+            end = range.end;
+        } else {
+            end = end.max(range.end);
         }
-        end = end.max(range.end);
     }
     result.push_str(&xml[end..]);
     result

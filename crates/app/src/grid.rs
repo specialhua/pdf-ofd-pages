@@ -54,6 +54,34 @@ impl Grid {
         // 极端长页留给悬浮预览完整放大，避免一张缩略图占掉过多滚动距离。
         (width * ratio.clamp(0.08, 4.0)).max(12.0)
     }
+
+    /// 根据滚动内容坐标 `(rel_x, content_y)` 命中目标卡片槽位及是否落在右半侧。
+    pub fn hit_test(
+        &self,
+        rel_x: f32,
+        content_y: f32,
+        col_width: f32,
+        count: usize,
+    ) -> Option<(usize, bool)> {
+        if count == 0 || self.rows.len() < 2 || col_width <= 0.0 {
+            return None;
+        }
+        let num_rows = self.rows.len() - 1;
+        let row = self
+            .rows
+            .partition_point(|&offset| offset <= content_y.max(0.0))
+            .saturating_sub(1)
+            .min(num_rows - 1);
+        let col_f = (rel_x / col_width).clamp(0.0, self.columns as f32 - 0.001);
+        let col = (col_f.floor() as usize).min(self.columns - 1);
+        let raw = row * self.columns + col;
+        if raw >= count {
+            Some((count - 1, true))
+        } else {
+            let local_x = rel_x - (col as f32) * col_width;
+            Some((raw, local_x >= col_width * 0.5))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +98,8 @@ mod tests {
         assert_eq!(narrow.top(2), 178.0);
         assert_eq!(wide.top(1), 318.0);
         assert_eq!(narrow.visible(180.0, 50.0, ratios.len()), 2..3);
+        assert_eq!(narrow.hit_test(20.0, 10.0, 108.0, 3), Some((0, false)));
+        assert_eq!(narrow.hit_test(90.0, 10.0, 108.0, 3), Some((0, true)));
+        assert_eq!(narrow.hit_test(190.0, 200.0, 108.0, 3), Some((2, true)));
     }
 }
