@@ -11,12 +11,14 @@
   - **导出原生 OFD**：支持自定义页序重排、保留附件与有效书签/大纲/链接，并联动 `ofdrw-rs` 的 `rotate_page` 支持无损刚体旋转与 `validate_references()` 校验。
 - **跨平台全量发版**：macOS（arm64/x86_64 `.dmg`）、Windows（x64 `.zip` / `_setup.exe`）、通用 Linux（amd64/arm64 `.tar.gz`/`.deb`/`.AppImage`）、统信 UOS 20（`compat` `.deb`）。
 
-## v2.0.x — 体验打磨、内存优化与引擎常规跟随
+## v2.0.1 — 内存占用与渲染调度优化
 
-- **已完成（P0/P1 内存与调度优化）**：
-  - 系统字体按文件路径去重 + 只读 `memmap2` 映射（消除巨型 `.ttc` 字体集整包重复拷贝）；
-  - macOS / Windows 启用 `mimalloc` 全局分配器，Linux / UOS 限制 glibc arena 上限并在切文档/导出/空闲时主动 `malloc_trim`；
-  - 缩略图升级为 L1（CPU+GPU 综合记账真 LRU）+ L2（QOI 无损压缩温缓存），支持分级物理长边上限、复用独立预览窗、悬停大图总字节预算控制、线程级有界 `hayro::RenderCache` 复用与视口过期任务快速跳过。
+- **系统字体零拷贝去重**：按文件路径去重并以只读 `memmap2` 映射系统字体，消除巨型 `.ttc` 字体集重复整包拷贝进堆。
+- **平台级分配器与堆内存主动归还**：macOS / Windows 启用 `mimalloc` 全局分配器；Linux / UOS 限制 glibc arena 上限并在切换文档、导出完成及线程空闲后主动 `malloc_trim`。
+- **双层真 LRU 缩略图缓存 + 分级分辨率**：升级为 L1（CPU+GPU 综合记账热区）+ L2（纯 Rust 无损 QOI 压缩温区，零 GPU 纹理），并按卡片逻辑尺寸分级限制物理长边。
+- **渲染管线与预览优化**：直出白底 RGB8 零中间拷贝、线程级有界 `hayro::RenderCache` 复用与空闲释放、视口过期任务跳过、收敛并发度、悬停大图总字节预算控制及复用独立预览窗。
+
+## v2.0.x — 体验打磨与引擎常规跟随
 - 拖拽文件进窗口打开、macOS Finder「打开方式」事件接入。
 - 点击进入可驻留大图精览模式（键盘翻页、缩放）。
 - 记住上次窗口尺寸与每行列数。

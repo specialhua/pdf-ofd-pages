@@ -73,7 +73,7 @@
 - **通用现代 Linux**：提供 `*_linux_amd64.deb`、`*_linux_arm64.deb`、`*_linux_x86_64.AppImage` 及便携 `.tar.gz`。
 - **统信 UOS V20（ARM64 离线兼容版）**：下载 `*_uos20_arm64.deb` 并执行：
   ```sh
-  sudo dpkg -i pdf-ofd-pages_2.0.0_uos20_arm64.deb
+  sudo dpkg -i pdf-ofd-pages_2.0.1_uos20_arm64.deb
   pdf-ofd-pages
   ```
 
