@@ -6,6 +6,7 @@ export struct Thumbnail {
     rotation: int,
     top: length,
     paper-height: length,
+    row-paper-height: length,
     image: image,
     ready: bool,
     failed: bool,
@@ -39,7 +40,7 @@ component PageTile inherits Rectangle {
         x: -4px;
         y: 0px;
         width: 3px;
-        height: root.thumbnail.paper-height;
+        height: root.thumbnail.row-paper-height;
         background: Palette.accent-background;
         border-radius: 2px;
     }
@@ -47,14 +48,15 @@ component PageTile inherits Rectangle {
         x: parent.width + 1px;
         y: 0px;
         width: 3px;
-        height: root.thumbnail.paper-height;
+        height: root.thumbnail.row-paper-height;
         background: Palette.accent-background;
         border-radius: 2px;
     }
 
+    // 纸面在同行统一高度的小画布中垂直居中，使横向/矮页与竖向页底部控件齐平
     Rectangle {
         x: 0px;
-        y: 0px;
+        y: (root.thumbnail.row-paper-height - root.thumbnail.paper-height) / 2;
         width: parent.width;
         height: root.thumbnail.paper-height;
         background: Palette.control-background;
@@ -140,7 +142,7 @@ component PageTile inherits Rectangle {
     }
     HorizontalLayout {
         x: 0px;
-        y: root.thumbnail.paper-height + 4px;
+        y: root.thumbnail.row-paper-height + 4px;
         width: parent.width;
         height: 26px;
         spacing: 2px;
@@ -410,7 +412,7 @@ export component MainWindow inherits Window {
                     x: mod(thumb.index, root.grid-columns) * grid.column-width + 4px;
                     y: thumb.top + 4px;
                     width: root.paper-width;
-                    height: thumb.paper-height + 30px;
+                    height: thumb.row-paper-height + 30px;
                     thumbnail: thumb;
                     enabled: !root.busy && !root.show-diagnostics;
                     toggle => { root.toggle-page(thumb.index); }

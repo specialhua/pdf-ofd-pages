@@ -990,7 +990,9 @@ impl Browser {
             for slot in visible {
                 let page = state.pages.entries[slot];
                 let ratio = state.ratio_for_slot(slot);
-                let top = state.grid.as_ref().unwrap().top(slot);
+                let grid = state.grid.as_ref().unwrap();
+                let top = grid.top(slot);
+                let row_paper_height = grid.row_paper_height(slot);
                 let paper_height = Grid::paper_height(paper_width, ratio);
                 let edge = thumbnail_edge(paper_width, paper_height, scale);
                 let (ready, failed, image) = match state
@@ -1016,6 +1018,7 @@ impl Browser {
                     rotation: page.rotation.degrees(),
                     top,
                     paper_height,
+                    row_paper_height,
                     image,
                     ready,
                     failed,
@@ -1421,11 +1424,16 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
 
         // Rotate slot 0 clockwise: cached portrait 200x300 rotates in-memory to 300x200 without re-requesting render.
+        // Slot 0 becomes shorter than portrait slot 1 in the same row, so both share row_paper_height for bottom alignment.
         window.invoke_rotate_page(0, true);
         let tile0 = window.get_thumbnails().row_data(0).unwrap();
+        let tile1 = window.get_thumbnails().row_data(1).unwrap();
         assert_eq!(tile0.rotation, 90);
         assert_eq!(tile0.image.size().width, 300);
         assert_eq!(tile0.image.size().height, 200);
+        assert!(tile0.paper_height < tile1.paper_height);
+        assert!((tile0.row_paper_height - tile1.row_paper_height).abs() < 0.5);
+        assert!((tile0.row_paper_height - tile1.paper_height).abs() < 0.5);
         assert!(window.get_can_undo());
         assert!(window.get_pages_modified());
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));

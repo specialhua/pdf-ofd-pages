@@ -2,6 +2,11 @@
 members = ["crates/app"]
 resolver = "2"
 
+# 让 dev/test 模式下第三方渲染与解码库保持优化，避免本地 cargo run 预览大文件卡顿，
+# 同时本仓库 crate 依然保持快速增量编译。
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 strip = true
