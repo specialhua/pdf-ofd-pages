@@ -7,8 +7,10 @@ use slint::winit_030::{
     },
     EventResult, WinitWindowAccessor,
 };
-use slint::{ComponentHandle, Image, PlatformError, Window};
+use slint::{ComponentHandle, Image, PlatformError, Timer, Window};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 const COVERAGE: f64 = 0.96;
 
@@ -62,7 +64,9 @@ impl Screen {
                 monitor,
                 available: PreviewSize {
                     width: width.floor() as u32,
-                    height: (f64::from(monitor_size.height) * COVERAGE).floor().max(1.0) as u32,
+                    height: (f64::from(monitor_size.height) * COVERAGE)
+                        .floor()
+                        .max(1.0) as u32,
                 },
                 edge_x: if on_right {
                     right_edge.ceil()
@@ -78,72 +82,167 @@ impl Screen {
     pub fn size(&self) -> PreviewSize {
         self.available
     }
+}
 
+type DismissCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+
+/// 复用单一独立预览窗口实例，避免每次悬停都新建/销毁 OpenGL 上下文导致驱动显存滞留与卡顿。
+#[derive(Default)]
+pub struct ScreenPreviewHost {
+    window: RefCell<Option<ScreenPreview>>,
+    dismiss: DismissCallback,
+    focused: Rc<Cell<bool>>,
+    visible: Rc<Cell<bool>>,
+    generation: Rc<Cell<u64>>,
+}
+
+impl ScreenPreviewHost {
     pub fn show(
-        self,
+        &self,
+        screen: Screen,
         image: Image,
         dismiss: impl Fn() + 'static,
-    ) -> Result<ScreenPreview, PlatformError> {
-        let preview = ScreenPreview::new()?;
+    ) -> Result<(), PlatformError> {
+        let mut slot = self.window.borrow_mut();
+        let created = slot.is_none();
+        if slot.is_none() {
+            let preview = ScreenPreview::new()?;
+            let dismiss_ref = Rc::clone(&self.dismiss);
+            let focused_ref = Rc::clone(&self.focused);
+            let window = preview.window();
+            let dismiss_on_input = Rc::clone(&dismiss_ref);
+            window.on_winit_window_event(move |_, event| {
+                let close = match event {
+                    WindowEvent::CursorEntered { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                    | WindowEvent::Touch(_) => true,
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        event.state.is_pressed()
+                            && event.logical_key == Key::Named(NamedKey::Escape)
+                    }
+                    WindowEvent::Focused(active) => {
+                        let lost_focus = focused_ref.get() && !active;
+                        focused_ref.set(*active);
+                        lost_focus
+                    }
+                    _ => false,
+                };
+                if close {
+                    if let Some(cb) = dismiss_on_input.borrow().as_ref() {
+                        cb();
+                    }
+                    EventResult::PreventDefault
+                } else {
+                    EventResult::Propagate
+                }
+            });
+            window.on_close_requested(move || {
+                if let Some(cb) = dismiss_ref.borrow().as_ref() {
+                    cb();
+                }
+                slint::CloseRequestResponse::KeepWindowShown
+            });
+            *slot = Some(preview);
+        }
+
+        let preview = slot.as_ref().unwrap();
         let page = image.size();
-        let size = fitted_size(self.size(), page.width, page.height);
+        let size = fitted_size(screen.size(), page.width, page.height);
         preview.set_page_image(image);
         let window = preview.window();
-        let monitor_size = self.monitor.size();
-        let origin = self.monitor.position();
-        let x = if self.on_right {
-            self.edge_x
+        let monitor_size = screen.monitor.size();
+        let origin = screen.monitor.position();
+        let x = if screen.on_right {
+            screen.edge_x
         } else {
-            self.edge_x - size.width as i32
+            screen.edge_x - size.width as i32
         };
-        let y = (self.anchor_y - (size.height / 2) as i32).clamp(
+        let y = (screen.anchor_y - (size.height / 2) as i32).clamp(
             origin.y,
             origin.y + (monitor_size.height - size.height) as i32,
         );
         window.set_position(slint::PhysicalPosition::new(x, y));
         window.set_size(size);
 
-        let dismiss = Rc::new(dismiss);
-        let dismiss_on_input = Rc::clone(&dismiss);
-        let mut focused = false;
-        window.on_winit_window_event(move |_, event| {
-            let close = match event {
-                WindowEvent::CursorEntered { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
-                    ..
-                }
-                | WindowEvent::Touch(_) => true,
-                WindowEvent::KeyboardInput { event, .. } => {
-                    event.state.is_pressed() && event.logical_key == Key::Named(NamedKey::Escape)
-                }
-                WindowEvent::Focused(active) => {
-                    let lost_focus = focused && !active;
-                    focused = *active;
-                    lost_focus
-                }
-                _ => false,
-            };
-            if close {
-                dismiss_on_input();
-                EventResult::PreventDefault
-            } else {
-                EventResult::Propagate
-            }
-        });
-        window.on_close_requested(move || {
-            dismiss();
-            slint::CloseRequestResponse::KeepWindowShown
-        });
+        *self.dismiss.borrow_mut() = Some(Box::new(dismiss));
+        self.focused.set(false);
+        self.visible.set(true);
+        self.generation.set(self.generation.get().wrapping_add(1));
 
         preview.show()?;
         #[cfg(target_os = "windows")]
-        {
+        if created {
             use slint::winit_030::winit::platform::windows::WindowExtWindows;
             let _ = window.with_winit_window(|native| native.set_skip_taskbar(true));
         }
-        Ok(preview)
+        #[cfg(not(target_os = "windows"))]
+        let _ = created;
+        Ok(())
+    }
+
+    pub fn hide(&self) {
+        self.dismiss.borrow_mut().take();
+        self.focused.set(false);
+        if !self.visible.replace(false) {
+            return;
+        }
+        let gen = self.generation.get().wrapping_add(1);
+        self.generation.set(gen);
+        let weak = self
+            .window
+            .borrow()
+            .as_ref()
+            .map(|preview| {
+                // 立即清空大图句柄，让 CPU 像素与 GPU 纹理即时释放。
+                preview.set_page_image(Image::default());
+                preview.as_weak()
+            });
+        if let Some(weak) = weak {
+            let generation = Rc::clone(&self.generation);
+            // 在当前窗口事件返回后再隐藏窗口，避免事件回调重入。
+            Timer::single_shot(Duration::ZERO, move || {
+                if generation.get() == gen {
+                    if let Some(preview) = weak.upgrade() {
+                        let _ = preview.hide();
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
+    pub fn has_focus(&self) -> bool {
+        if !self.visible.get() {
+            return false;
+        }
+        self.window
+            .borrow()
+            .as_ref()
+            .is_some_and(|preview| {
+                preview
+                    .window()
+                    .with_winit_window(|native| native.has_focus())
+                    == Some(true)
+            })
+    }
+
+    /// 主窗口关闭时销毁复用的预览窗，确保事件循环能够干净退出。
+    pub fn destroy(&self) {
+        self.dismiss.borrow_mut().take();
+        self.focused.set(false);
+        self.visible.set(false);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(preview) = self.window.borrow_mut().take() {
+            preview.set_page_image(Image::default());
+            let _ = preview.hide();
+        }
     }
 }
 

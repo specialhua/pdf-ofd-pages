@@ -1,6 +1,6 @@
 //! 真机测试用的环境信息。
 
-use crate::{fonts, thumbnails, window_backend};
+use crate::{fonts, memory, thumbnails, window_backend};
 use std::process::Command;
 
 fn run(program: &str, args: &[&str]) -> String {
@@ -75,12 +75,13 @@ pub fn environment(backend: &str) -> String {
     let db = fonts::system();
     let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         thumbnails::worker_count(),
+        memory::allocator_name(),
         window_backend::renderer_mode(),
         db.len(),
         chinese_fonts(db),
@@ -99,12 +100,13 @@ pub fn environment(backend: &str) -> String {
     let db = fonts::system();
     let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         thumbnails::worker_count(),
+        memory::allocator_name(),
         window_backend::renderer_mode(),
         db.len(),
         chinese_fonts(db),
@@ -125,13 +127,14 @@ pub fn environment(backend: &str) -> String {
     let db = fonts::system();
     let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\nglibc：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\n渲染模式：{}\nzenity：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\nglibc：{}\n内存分配：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\n渲染模式：{}\nzenity：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         thumbnails::worker_count(),
         run("getconf", &["GNU_LIBC_VERSION"]),
+        memory::allocator_name(),
         var("XDG_SESSION_TYPE"),
         var("DISPLAY"),
         var("WAYLAND_DISPLAY"),

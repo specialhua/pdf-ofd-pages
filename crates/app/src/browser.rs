@@ -1,12 +1,18 @@
 //! 缩略图优先请求可见页，按文档版本丢弃旧的结果，并管理选页、旋转、拖拽排序与撤销。
+//!
+//! 缓存采用 L1 / L2 双层真 LRU：
+//! - L1（热区）：保存已解码的 `slint::Image`，按 CPU + GPU 综合占用记账；
+//! - L2（温区）：L1 淘汰时用 QOI 无损压缩成 RGB8 字节（零 GPU 纹理），翻回时毫秒级恢复，无需重渲。
 
 use crate::{
     document::PreviewSize,
     grid::Grid,
     pages::{ExportPage, PageList, Rotation},
-    thumbnails,
+    screen_preview::{Screen, ScreenPreviewHost},
+    thumb_codec::CompressedRgb,
+    thumbnails::{self, ViewportTracker},
 };
-use crate::{screen_preview::Screen, Job, MainWindow, ScreenPreview, Thumbnail, ThumbnailBounds};
+use crate::{Job, MainWindow, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
     winit::{
         event::{ElementState, WindowEvent},
@@ -14,41 +20,53 @@ use slint::winit_030::{
     },
     EventResult, WinitWindowAccessor,
 };
-use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "desktop")]
-const CACHE_PAGES: usize = 128;
+const L1_CACHE_PAGES: usize = 48;
 #[cfg(not(feature = "desktop"))]
-const CACHE_PAGES: usize = 48;
+const L1_CACHE_PAGES: usize = 32;
+/// L1 热区总预算（`desktop` 按 CPU RGB8 + GPU RGBA8 ≈ 7 B/px 估算；`compat` 纯软渲按 3 B/px 估算）。
 #[cfg(feature = "desktop")]
-const CACHE_BYTES: usize = 192 * 1024 * 1024;
+const L1_CACHE_BYTES: usize = 96 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
-const CACHE_BYTES: usize = 48 * 1024 * 1024;
+const L1_CACHE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(feature = "desktop")]
+const L2_CACHE_PAGES: usize = 320;
+#[cfg(not(feature = "desktop"))]
+const L2_CACHE_PAGES: usize = 128;
+#[cfg(feature = "desktop")]
+const L2_CACHE_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(not(feature = "desktop"))]
+const L2_CACHE_BYTES: usize = 12 * 1024 * 1024;
 #[cfg(feature = "desktop")]
 const SCROLL_IDLE: Duration = Duration::from_millis(70);
 #[cfg(not(feature = "desktop"))]
 const SCROLL_IDLE: Duration = Duration::from_millis(180);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 
-struct CachedThumbnail {
+struct HotThumbnail {
     source_index: usize,
     edge: u32,
     image: Option<Image>,
     rotated: Option<(Rotation, Image)>,
 }
 
-impl CachedThumbnail {
+impl HotThumbnail {
     fn bytes(&self) -> usize {
-        let base = self.image.as_ref().map_or(0, image_rgb_bytes);
+        let base = self.image.as_ref().map_or(0, image_footprint_bytes);
         let rot = self
             .rotated
             .as_ref()
-            .map_or(0, |(_, img)| image_rgb_bytes(img));
+            .map_or(0, |(_, img)| image_footprint_bytes(img));
         base + rot
     }
 
@@ -68,9 +86,216 @@ impl CachedThumbnail {
     }
 }
 
-fn image_rgb_bytes(image: &Image) -> usize {
+struct WarmThumbnail {
+    source_index: usize,
+    edge: u32,
+    compressed: CompressedRgb,
+}
+
+#[derive(Default)]
+struct ThumbnailCache {
+    hot: VecDeque<HotThumbnail>,
+    hot_bytes: usize,
+    warm: VecDeque<WarmThumbnail>,
+    warm_bytes: usize,
+}
+
+impl ThumbnailCache {
+    fn clear(&mut self) {
+        self.hot.clear();
+        self.hot_bytes = 0;
+        self.warm.clear();
+        self.warm_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.hot.is_empty() && self.warm.is_empty()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn cached_edge(&self, source_index: usize) -> Option<u32> {
+        self.hot
+            .iter()
+            .find(|entry| entry.source_index == source_index)
+            .map(|entry| entry.edge)
+            .or_else(|| {
+                self.warm
+                    .iter()
+                    .find(|entry| entry.source_index == source_index)
+                    .map(|entry| entry.edge)
+            })
+    }
+
+    fn insert(&mut self, source_index: usize, edge: u32, image: Image, loaded: bool) {
+        let old_hot = self
+            .hot
+            .iter()
+            .position(|entry| entry.source_index == source_index)
+            .map(|pos| {
+                let removed = self.hot.remove(pos).unwrap();
+                self.hot_bytes = self.hot_bytes.saturating_sub(removed.bytes());
+                removed
+            });
+        let old_warm = self
+            .warm
+            .iter()
+            .position(|entry| entry.source_index == source_index)
+            .map(|pos| {
+                let removed = self.warm.remove(pos).unwrap();
+                self.warm_bytes = self
+                    .warm_bytes
+                    .saturating_sub(removed.compressed.byte_len());
+                removed
+            });
+
+        let resolved_image = if loaded {
+            Some(image)
+        } else {
+            old_hot.and_then(|entry| entry.image).or_else(|| {
+                old_warm
+                    .and_then(|entry| entry.compressed.decode())
+                    .map(Image::from_rgb8)
+            })
+        };
+        let entry = HotThumbnail {
+            source_index,
+            edge,
+            image: resolved_image,
+            rotated: None,
+        };
+        self.hot_bytes += entry.bytes();
+        self.hot.push_back(entry);
+    }
+
+    /// 命中时刷新 LRU 顺序；若命中 L2 温缓存则即时解码回升至 L1。
+    fn get_for_display(&mut self, source_index: usize, rotation: Rotation) -> Option<(u32, Option<Image>)> {
+        if let Some(pos) = self
+            .hot
+            .iter()
+            .position(|entry| entry.source_index == source_index)
+        {
+            let mut entry = self.hot.remove(pos).unwrap();
+            let before = entry.bytes();
+            let edge = entry.edge;
+            let image = entry.image_for(rotation);
+            let after = entry.bytes();
+            self.hot_bytes = self.hot_bytes.saturating_sub(before) + after;
+            self.hot.push_back(entry);
+            return Some((edge, image));
+        }
+
+        if let Some(pos) = self
+            .warm
+            .iter()
+            .position(|entry| entry.source_index == source_index)
+        {
+            let warm = self.warm.remove(pos).unwrap();
+            self.warm_bytes = self.warm_bytes.saturating_sub(warm.compressed.byte_len());
+            let decoded = warm.compressed.decode().map(Image::from_rgb8);
+            let mut hot = HotThumbnail {
+                source_index: warm.source_index,
+                edge: warm.edge,
+                image: decoded,
+                rotated: None,
+            };
+            let image = hot.image_for(rotation);
+            let edge = hot.edge;
+            self.hot_bytes += hot.bytes();
+            self.hot.push_back(hot);
+            return Some((edge, image));
+        }
+        None
+    }
+
+    fn evict(&mut self, visible_sources: &HashSet<usize>, min_hot_pages: usize) {
+        self.evict_with_limits(
+            visible_sources,
+            L1_CACHE_PAGES.max(min_hot_pages),
+            L1_CACHE_BYTES,
+            L2_CACHE_PAGES,
+            L2_CACHE_BYTES,
+        );
+    }
+
+    fn evict_with_limits(
+        &mut self,
+        visible_sources: &HashSet<usize>,
+        max_hot_pages: usize,
+        max_hot_bytes: usize,
+        max_warm_pages: usize,
+        max_warm_bytes: usize,
+    ) {
+        while self.hot.len() > max_hot_pages || self.hot_bytes > max_hot_bytes {
+            let Some(slot) = self
+                .hot
+                .iter()
+                .position(|cached| !visible_sources.contains(&cached.source_index))
+            else {
+                break;
+            };
+            let evicted = self.hot.remove(slot).unwrap();
+            self.hot_bytes = self.hot_bytes.saturating_sub(evicted.bytes());
+            self.demote_to_warm(evicted, max_warm_pages, max_warm_bytes);
+        }
+    }
+
+    fn demote_to_warm(&mut self, entry: HotThumbnail, max_warm_pages: usize, max_warm_bytes: usize) {
+        if max_warm_pages == 0 || max_warm_bytes == 0 {
+            return;
+        }
+        let Some(image) = entry.image else {
+            return;
+        };
+        let size = image.size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let Some(rgb) = image.to_rgb8() else {
+            return;
+        };
+        let compressed = CompressedRgb::encode(&rgb);
+        let len = compressed.byte_len();
+        if len > max_warm_bytes {
+            return;
+        }
+        if let Some(pos) = self
+            .warm
+            .iter()
+            .position(|old| old.source_index == entry.source_index)
+        {
+            let removed = self.warm.remove(pos).unwrap();
+            self.warm_bytes = self
+                .warm_bytes
+                .saturating_sub(removed.compressed.byte_len());
+        }
+        while self.warm.len() >= max_warm_pages || self.warm_bytes + len > max_warm_bytes {
+            let Some(oldest) = self.warm.pop_front() else {
+                break;
+            };
+            self.warm_bytes = self
+                .warm_bytes
+                .saturating_sub(oldest.compressed.byte_len());
+        }
+        self.warm_bytes += len;
+        self.warm.push_back(WarmThumbnail {
+            source_index: entry.source_index,
+            edge: entry.edge,
+            compressed,
+        });
+    }
+}
+
+fn image_footprint_bytes(image: &Image) -> usize {
     let size = image.size();
-    size.width as usize * size.height as usize * 3
+    let pixels = size.width as usize * size.height as usize;
+    if cfg!(feature = "desktop") {
+        // CPU RGB8 (3B) + FemtoVG OpenGL RGBA8 纹理副本 (4B) ≈ 7 B/px
+        pixels * 7
+    } else {
+        // compat 纯软件渲染仅占 CPU RGB8 (3B)
+        pixels * 3
+    }
 }
 
 fn rotate_slint_image(image: &Image, rotation: Rotation) -> Image {
@@ -149,7 +374,7 @@ struct DragState {
 struct State {
     revision: i32,
     pages: PageList,
-    cache: VecDeque<CachedThumbnail>,
+    cache: ThumbnailCache,
     pending: BTreeMap<(i32, usize), ThumbnailRequest>,
     preview_pending: Option<i32>,
     source_ratios: Vec<f32>,
@@ -186,12 +411,13 @@ impl State {
 pub struct Browser {
     window: Weak<MainWindow>,
     worker: Sender<Job>,
+    viewport: Arc<ViewportTracker>,
     state: RefCell<State>,
     tiles: Rc<VecModel<Thumbnail>>,
     hovered: Cell<Option<Anchor>>,
     blocked_hover: Cell<Option<(usize, bool)>>,
     preview_id: Cell<i32>,
-    screen_preview: RefCell<Option<ScreenPreview>>,
+    screen_preview: ScreenPreviewHost,
     preview_screen: RefCell<Option<Screen>>,
     preview_needed: Cell<Option<(usize, PreviewSize, Rotation)>>,
     modifiers: Cell<ModifiersState>,
@@ -201,18 +427,28 @@ pub struct Browser {
 }
 
 impl Browser {
+    #[cfg(test)]
     pub fn connect(window: &MainWindow, worker: Sender<Job>) -> Rc<Self> {
+        Self::connect_with_viewport(window, worker, Arc::default())
+    }
+
+    pub fn connect_with_viewport(
+        window: &MainWindow,
+        worker: Sender<Job>,
+        viewport: Arc<ViewportTracker>,
+    ) -> Rc<Self> {
         let tiles = Rc::new(VecModel::default());
         window.set_thumbnails(tiles.clone().into());
         let browser = Rc::new(Self {
             window: window.as_weak(),
             worker,
+            viewport,
             state: RefCell::default(),
             tiles,
             hovered: Cell::default(),
             blocked_hover: Cell::default(),
             preview_id: Cell::default(),
-            screen_preview: RefCell::default(),
+            screen_preview: ScreenPreviewHost::default(),
             preview_screen: RefCell::default(),
             preview_needed: Cell::default(),
             modifiers: Cell::new(ModifiersState::empty()),
@@ -234,6 +470,7 @@ impl Browser {
             state.drag = None;
             state.is_ofd = is_ofd;
             state.cache.clear();
+            state.pending.retain(|(rev, _), _| *rev == revision);
             state.thumbnail_times.clear();
             drop(state);
             if let Some(window) = view.window.upgrade() {
@@ -352,7 +589,7 @@ impl Browser {
                 }
                 | WindowEvent::Touch(_)
                     if view.hovered.get().is_some()
-                        && view.screen_preview.borrow().is_none()
+                        && !view.screen_preview.is_visible()
                         && !view
                             .window
                             .upgrade()
@@ -369,6 +606,7 @@ impl Browser {
         window.window().on_close_requested(move || {
             if let Some(view) = view.upgrade() {
                 view.cancel_preview();
+                view.screen_preview.destroy();
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -403,20 +641,12 @@ impl Browser {
                 let mut state = view.state.borrow_mut();
                 let source_index = source_index as usize;
                 let request = state.pending.remove(&(revision, source_index));
-                if let Some(request) = request.filter(|_| revision == state.revision) {
-                    let old_image = state
+                let cancelled = !loaded && elapsed < 0;
+                if let Some(request) = request.filter(|_| revision == state.revision && !cancelled)
+                {
+                    state
                         .cache
-                        .iter()
-                        .position(|cached| cached.source_index == source_index)
-                        .and_then(|offset| state.cache.remove(offset))
-                        .and_then(|cached| cached.image);
-                    let image = if loaded { Some(image) } else { old_image };
-                    state.cache.push_back(CachedThumbnail {
-                        source_index,
-                        edge: request.edge,
-                        image,
-                        rotated: None,
-                    });
+                        .insert(source_index, request.edge, image, loaded);
                     if loaded {
                         state.thumbnail_times.push_back(elapsed);
                         if state.thumbnail_times.len() > 24 {
@@ -713,13 +943,7 @@ impl Browser {
         self.preview_id.set(self.preview_id.get().wrapping_add(1));
         self.preview_needed.set(None);
         self.preview_screen.borrow_mut().take();
-        let screen = self.screen_preview.borrow_mut().take();
-        if let Some(preview) = screen {
-            // 在当前窗口事件返回后再释放 Wayland surface。
-            Timer::single_shot(Duration::ZERO, move || {
-                let _ = preview.hide();
-            });
-        }
+        self.screen_preview.hide();
         if let Some(window) = self.window.upgrade() {
             if window.get_preview_visible() {
                 window.set_preview_visible(false);
@@ -761,11 +985,7 @@ impl Browser {
                 .window
                 .upgrade()
                 .is_some_and(|main| focused(main.window()))
-                && !view
-                    .screen_preview
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|preview| focused(preview.window()))
+                && !view.screen_preview.has_focus()
             {
                 view.dismiss_preview();
             }
@@ -794,9 +1014,8 @@ impl Browser {
             let ratio = state.ratio_for_slot(anchor.slot);
             let thumbnail = state
                 .cache
-                .iter_mut()
-                .find(|cached| cached.source_index == anchor.source_index)
-                .and_then(|cached| cached.image_for(anchor.rotation));
+                .get_for_display(anchor.source_index, anchor.rotation)
+                .and_then(|(_, img)| img);
             (ratio, thumbnail)
         };
         let [left, top, right, bottom] = anchor.paper;
@@ -878,7 +1097,7 @@ impl Browser {
         if let Some(screen) = screen {
             let view = Rc::downgrade(self);
             let hover_id = self.preview_id.get();
-            match screen.show(image.clone(), move || {
+            match self.screen_preview.show(screen, image.clone(), move || {
                 if let Some(view) = view
                     .upgrade()
                     .filter(|view| view.preview_id.get() == hover_id)
@@ -886,10 +1105,7 @@ impl Browser {
                     view.dismiss_preview();
                 }
             }) {
-                Ok(preview) => {
-                    self.screen_preview.replace(Some(preview));
-                    return;
-                }
+                Ok(()) => return,
                 Err(error) => eprintln!("无法打开独立预览：{error}"),
             }
         }
@@ -978,18 +1194,6 @@ impl Browser {
                 .clone()
                 .map(|slot| state.pages.entries[slot].source_index)
                 .collect();
-            let capacity = CACHE_PAGES.max(visible.len());
-            let mut bytes: usize = state.cache.iter().map(CachedThumbnail::bytes).sum();
-            while state.cache.len() > capacity || bytes > CACHE_BYTES {
-                let Some(slot) = state
-                    .cache
-                    .iter()
-                    .position(|cached| !visible_sources.contains(&cached.source_index))
-                else {
-                    break;
-                };
-                bytes -= state.cache.remove(slot).unwrap().bytes();
-            }
             let mut missing = Vec::new();
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
@@ -1006,18 +1210,16 @@ impl Browser {
                 let edge = thumbnail_edge(paper_width, paper_height, scale);
                 let (ready, failed, image) = match state
                     .cache
-                    .iter_mut()
-                    .find(|cached| cached.source_index == page.source_index)
+                    .get_for_display(page.source_index, page.rotation)
                 {
                     None => {
                         missing.push((page.source_index, edge));
                         (false, false, Image::default())
                     }
-                    Some(cached) => {
-                        if cached.edge < edge {
+                    Some((cached_edge, img)) => {
+                        if cached_edge < edge {
                             upgrades.push((page.source_index, edge));
                         }
-                        let img = cached.image_for(page.rotation);
                         (true, img.is_none(), img.unwrap_or_default())
                     }
                 };
@@ -1037,29 +1239,37 @@ impl Browser {
                     drop_after: drag.is_some_and(|d| d.target == Some((slot, true))),
                 });
             }
+            // 在完成本次可见页回升后再淘汰 L1（并降级至 L2 压缩缓存），确保可见页不被误逐。
+            state.cache.evict(&visible_sources, visible_range.len());
+
+            #[cfg(feature = "desktop")]
+            let mut wanted_sources = visible_sources;
+            #[cfg(not(feature = "desktop"))]
+            let wanted_sources = visible_sources;
             #[cfg(feature = "desktop")]
             let mut prefetch = Vec::new();
             #[cfg(not(feature = "desktop"))]
             let prefetch: Vec<(usize, u32)> = Vec::new();
             #[cfg(feature = "desktop")]
-            if missing.is_empty() && upgrades.is_empty() && !visible_range.is_empty() {
+            if !visible_range.is_empty() {
                 let next_end = (visible_range.end + columns).min(total);
                 let prev_start = visible_range.start.saturating_sub(columns);
                 for slot in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
                     let page = state.pages.entries[slot];
-                    let ratio = state.ratio_for_slot(slot);
-                    let paper_height = Grid::paper_height(paper_width, ratio);
-                    let edge = thumbnail_edge(paper_width, paper_height, scale);
-                    let cached = state
-                        .cache
-                        .iter()
-                        .find(|cached| cached.source_index == page.source_index);
-                    if cached.is_none_or(|cached| cached.edge < edge) {
-                        prefetch.push((page.source_index, edge));
+                    wanted_sources.insert(page.source_index);
+                    if missing.is_empty() && upgrades.is_empty() {
+                        let ratio = state.ratio_for_slot(slot);
+                        let paper_height = Grid::paper_height(paper_width, ratio);
+                        let edge = thumbnail_edge(paper_width, paper_height, scale);
+                        let cached_edge = state.cache.cached_edge(page.source_index);
+                        if cached_edge.is_none_or(|cached| cached < edge) {
+                            prefetch.push((page.source_index, edge));
+                        }
                     }
                 }
             }
-            let _ = &visible_range;
+            self.viewport.update(state.revision, wanted_sources);
+
             if !window.get_busy() && !self.scroll_timer.running() {
                 let limit = thumbnails::worker_count();
                 let revision = state.revision;
@@ -1151,7 +1361,24 @@ fn drop_destination(from: usize, target: usize, after: bool, count: usize) -> us
 }
 
 fn thumbnail_edge(width: f32, height: f32, scale: f32) -> u32 {
-    let pixels = (width.max(height) * scale).ceil().clamp(192.0, 1024.0) as u32;
+    let logical_max = width.max(height);
+    // 按卡片逻辑尺寸分级限制最大物理长边，避免高分屏 5 列网格把小卡片渲染到 1024px 浪费 3 倍像素与显存。
+    let cap = if cfg!(feature = "desktop") {
+        if logical_max <= 440.0 {
+            576.0
+        } else if logical_max <= 640.0 {
+            768.0
+        } else {
+            896.0
+        }
+    } else if logical_max <= 440.0 {
+        448.0
+    } else if logical_max <= 640.0 {
+        576.0
+    } else {
+        640.0
+    };
+    let pixels = (logical_max * scale).ceil().clamp(192.0, cap) as u32;
     pixels.div_ceil(64) * 64
 }
 
@@ -1187,6 +1414,66 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_cache_demotes_lru_to_warm_qoi_and_promotes_losslessly() {
+        let mut cache = ThumbnailCache::default();
+        let mut buf0 = SharedPixelBuffer::<Rgb8Pixel>::new(64, 96);
+        buf0.make_mut_slice().fill(Rgb8Pixel::new(250, 250, 250));
+        buf0.make_mut_slice()[123] = Rgb8Pixel::new(18, 42, 99);
+        let img0 = Image::from_rgb8(buf0.clone());
+
+        let mut buf1 = SharedPixelBuffer::<Rgb8Pixel>::new(64, 96);
+        buf1.make_mut_slice().fill(Rgb8Pixel::new(240, 240, 240));
+        let img1 = Image::from_rgb8(buf1);
+
+        let mut buf2 = SharedPixelBuffer::<Rgb8Pixel>::new(64, 96);
+        buf2.make_mut_slice().fill(Rgb8Pixel::new(230, 230, 230));
+        let img2 = Image::from_rgb8(buf2);
+
+        cache.insert(0, 320, img0, true);
+        cache.insert(1, 320, img1, true);
+        // 访问 page 0 使其成为 MRU，随后 page 1 应成为最先降级至 L2 的页。
+        assert!(cache.get_for_display(0, Rotation::Deg0).is_some());
+        cache.insert(2, 320, img2, true);
+
+        let visible: HashSet<usize> = [2].into_iter().collect();
+        cache.evict_with_limits(&visible, 2, usize::MAX, 16, 1024 * 1024);
+        assert_eq!(cache.hot.len(), 2);
+        assert_eq!(cache.warm.len(), 1);
+        assert_eq!(cache.warm[0].source_index, 1);
+
+        // 再次压缩 L1 到 1 张，page 0 也降级到 L2，随后回升并验证像素无损。
+        cache.evict_with_limits(&visible, 1, usize::MAX, 16, 1024 * 1024);
+        assert_eq!(cache.hot.len(), 1);
+        assert_eq!(cache.warm.len(), 2);
+        assert!(cache.warm_bytes < 64 * 96 * 3);
+
+        let (edge, promoted) = cache.get_for_display(0, Rotation::Deg0).expect("promote from L2");
+        assert_eq!(edge, 320);
+        let restored = promoted.unwrap().to_rgb8().unwrap();
+        assert_eq!(restored.as_slice(), buf0.as_slice());
+    }
+
+    #[test]
+    fn cancelled_thumbnail_is_not_cached_as_failed() {
+        let (window, _clock) = test_window();
+        let (sender, requests) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [std::f32::consts::SQRT_2; 2].into(), false);
+        window.set_page_count(2);
+        window.set_source_page_count(2);
+        browser.refresh();
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 1, _))));
+
+        // 收到被视口跳过取消的回调（loaded=false, elapsed=-1）：不应标记为渲染失败，且下次刷新可重新调度。
+        window.invoke_thumbnail_ready(1, 0, Image::default(), false, -1);
+        let tile0 = window.get_thumbnails().row_data(0).unwrap();
+        assert!(!tile0.failed);
+        assert!(!tile0.ready);
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
+    }
+
+    #[test]
     fn viewport_prioritizes_visible_pages_and_hover_cancels_stale_previews() {
         let (window, clock) = test_window();
         let (sender, requests) = channel();
@@ -1219,7 +1506,7 @@ mod tests {
         };
         assert!(size.height > 600);
         assert!((window.get_anchor_x() - cursor.x).abs() < 1.0);
-        let detail = Image::from_rgba8(slint::SharedPixelBuffer::new(80, 120));
+        let detail = Image::from_rgb8(slint::SharedPixelBuffer::new(80, 120));
         window.invoke_preview_ready(1, 0, hover_id.wrapping_sub(1), detail.clone(), "".into());
         assert!(!window.get_preview_visible());
         window.invoke_preview_ready(1, 0, hover_id, detail, "".into());
@@ -1354,7 +1641,7 @@ mod tests {
         browser.dismiss_preview();
         update_timers_and_animations();
 
-        let image = Image::from_rgba8(slint::SharedPixelBuffer::new(80, 120));
+        let image = Image::from_rgb8(slint::SharedPixelBuffer::new(80, 120));
         window.invoke_preview_ready(1, 0, hover_id, image, "".into());
         assert!(!window.get_preview_visible());
         window.invoke_hover_thumbnail(0, true, 80.0, 200.0, ThumbnailBounds::default());

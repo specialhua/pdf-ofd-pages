@@ -4,10 +4,11 @@ use crate::fonts;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::path::Path;
 use std::sync::Arc;
 
-/// 不透明 RGBA 像素
+/// 不透明 RGBA 像素（供 `--selftest` 与测试输出 PNG 使用）
 pub struct PageImage {
     pub width: u32,
     pub height: u32,
@@ -143,6 +144,19 @@ impl Document {
             Self::Ofd(doc, _) => render_ofd(doc, index, dpi),
         }
     }
+
+    /// 直出白底不透明 RGB8 像素缓冲，省掉中间 `Vec<u8>` 拷贝并比 RGBA8 减少 25% 内存占用。
+    pub fn render_rgb8<'a>(
+        &'a self,
+        index: usize,
+        dpi: f32,
+        cache: &RenderCache<'a>,
+    ) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+        match self {
+            Self::Pdf(pdf) => render_pdf_rgb8(pdf, index, dpi, cache),
+            Self::Ofd(doc, _) => render_ofd_rgb8(doc, index, dpi),
+        }
+    }
 }
 
 pub fn render_pdf(pdf: &Pdf, index: usize, dpi: f32) -> Result<PageImage, String> {
@@ -167,6 +181,32 @@ pub fn render_pdf(pdf: &Pdf, index: usize, dpi: f32) -> Result<PageImage, String
     })
 }
 
+pub fn render_pdf_rgb8<'a>(
+    pdf: &'a Pdf,
+    index: usize,
+    dpi: f32,
+    cache: &RenderCache<'a>,
+) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+    let page = pdf.pages().get(index).ok_or("页码超出范围")?;
+    let scale = dpi / 72.0;
+    let pixmap = hayro::render(
+        page,
+        cache,
+        fonts::interpreter_settings(),
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+    Ok(rgba_slice_to_rgb8_buffer(
+        pixmap.data_as_u8_slice(),
+        pixmap.width().into(),
+        pixmap.height().into(),
+    ))
+}
+
 pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<PageImage, String> {
     // 直接取白底像素，省掉 PNG 的压缩和解压。
     let page = doc
@@ -177,4 +217,32 @@ pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<Pa
         height: page.height,
         rgba: page.pixels,
     })
+}
+
+pub fn render_ofd_rgb8(
+    doc: &ofdrw::OfdDocument,
+    index: usize,
+    dpi: f32,
+) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+    let page = doc
+        .page_rgba(index, dpi.into())
+        .map_err(|e| format!("OFD 渲染失败：{e}"))?;
+    Ok(rgba_slice_to_rgb8_buffer(
+        &page.pixels,
+        page.width,
+        page.height,
+    ))
+}
+
+fn rgba_slice_to_rgb8_buffer(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> SharedPixelBuffer<Rgb8Pixel> {
+    let mut rgb = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for (target, source) in rgb.make_mut_slice().iter_mut().zip(pixels) {
+        *target = Rgb8Pixel::new(source[0], source[1], source[2]);
+    }
+    rgb
 }

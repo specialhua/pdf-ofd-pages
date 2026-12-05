@@ -9,35 +9,42 @@ mod document;
 mod extract;
 mod fonts;
 mod grid;
+mod memory;
 mod ofd_subset;
 mod pages;
 mod report;
 mod screen_preview;
+mod thumb_codec;
 mod thumbnails;
 mod window_backend;
 
-use document::{Document, PageImage, PreviewSize};
+use document::{Document, PreviewSize};
+use hayro::RenderCache;
 use pages::{ExportPage, Rotation};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Weak};
+use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Weak};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
 const DPI: f32 = 144.0;
 #[cfg(feature = "desktop")]
-const PREVIEW_CACHE_LIMIT: usize = 8;
+const PREVIEW_CACHE_LIMIT: usize = 4;
 #[cfg(not(feature = "desktop"))]
 const PREVIEW_CACHE_LIMIT: usize = 2;
+/// 悬停大图缓存**总字节**上限（非单张上限）。
 #[cfg(feature = "desktop")]
-const PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
-const PREVIEW_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PREVIEW_RENDER_CACHE_RESET: usize = 16;
+const WORKER_IDLE_TRIM_TTL: Duration = Duration::from_secs(5);
+const MAX_LOG_LINES: usize = 120;
 
 enum Job {
     Open(PathBuf),
@@ -62,6 +69,7 @@ impl ExportFormat {
 }
 
 fn main() {
+    memory::init();
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest") {
@@ -120,143 +128,75 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     let (sender, receiver) = channel::<Job>();
     let weak = window.as_weak();
     let active_revision = Arc::new(AtomicI32::new(0));
-    let thumbnail_pool = thumbnails::start(&weak, &active_revision);
+    let viewport = Arc::new(thumbnails::ViewportTracker::default());
+    let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport);
     std::thread::spawn(move || {
         let environment = report::environment(backend);
-        let mut log = String::new();
+        let mut log = DiagnosticLog::default();
         show_report(&weak, &environment);
-        let mut current: Option<(Document, PathBuf)> = None;
         let mut revision = 0i32;
-        let mut previews = VecDeque::new();
-        for job in receiver {
+        let mut next_doc: Option<(Document, PathBuf)> = None;
+        loop {
+            if let Some((doc, path)) = next_doc.take() {
+                match run_document_session(
+                    &doc,
+                    &path,
+                    &mut revision,
+                    &active_revision,
+                    &thumbnail_pool,
+                    &receiver,
+                    &weak,
+                    &environment,
+                    &mut log,
+                ) {
+                    SessionEnd::Switch(opened) => {
+                        drop(doc);
+                        drop(path);
+                        memory::trim();
+                        next_doc = Some(opened);
+                    }
+                    SessionEnd::Disconnected => break,
+                }
+                continue;
+            }
+            let Ok(job) = receiver.recv() else { break };
             let begin = Instant::now();
             match job {
-                Job::Open(path) => match Document::open(&path) {
-                    Ok(doc) => {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let count = doc.page_count();
-                        let is_ofd = matches!(doc, Document::Ofd(..));
-                        let ratios = doc.page_ratios();
-                        current = Some((doc, path));
-                        revision = revision.wrapping_add(1);
-                        active_revision.store(revision, Ordering::Relaxed);
-                        previews.clear();
-
-                        log += &format!(
-                            "\n{name}\n打开 {count} 页：{} ms",
-                            begin.elapsed().as_millis()
-                        );
-                        let report = write_report(&log, &environment);
-                        let _ = weak.upgrade_in_event_loop(move |window| {
-                            window.invoke_document_opened(
-                                revision,
-                                Rc::new(slint::VecModel::from(ratios)).into(),
-                                is_ofd,
-                            );
-                            window.set_file_name(name.into());
-                            window.set_page_ranges("".into());
-                            window.set_selected_count(0);
-                            window.invoke_reset_thumbnail_scroll();
-                            window.set_page_count(count as i32);
-                            window.set_source_page_count(count as i32);
-                            window.set_can_undo(false);
-                            window.set_can_redo(false);
-                            window.set_pages_modified(false);
-                            window.set_is_ofd(is_ofd);
-                            window.set_report(report.into());
-                            window.set_status("".into());
-                            window.set_busy(false);
-                            window.invoke_thumbnail_window_changed();
-                        });
+                Job::Open(path) => {
+                    if let Some(opened) = open_document(
+                        path,
+                        &mut revision,
+                        &active_revision,
+                        &thumbnail_pool,
+                        &weak,
+                        &environment,
+                        &mut log,
+                        begin,
+                    ) {
+                        next_doc = Some(opened);
                     }
-                    Err(error) => {
-                        let _ = weak.upgrade_in_event_loop(move |window| {
-                            window.set_status(error.into());
-                            window.set_busy(false);
-                        });
-                    }
-                },
-                Job::Preview(request_revision, index, size, hover_id, rotation) => {
-                    let page = current
-                        .as_ref()
-                        .filter(|_| revision == request_revision)
-                        .ok_or_else(|| "文档已切换".to_owned())
-                        .and_then(|(doc, _)| preview(&mut previews, doc, index, size, rotation));
-                    let error = match &page {
-                        Ok(pixels) => {
-                            let count = current
-                                .as_ref()
-                                .map(|(doc, _)| doc.page_count())
-                                .unwrap_or_default();
-                            log += &format!(
-                                "\n预览第 {}/{count} 页：{} ms，{}×{} px（可用 {}×{} px）",
-                                index + 1,
-                                begin.elapsed().as_millis(),
-                                pixels.width(),
-                                pixels.height(),
-                                size.width,
-                                size.height,
-                            );
-                            String::new()
-                        }
-                        Err(error) => {
-                            log += &format!("\n{error}");
-                            error.clone()
-                        }
-                    };
-                    let report = write_report(&log, &environment);
+                }
+                Job::Preview(request_revision, index, _size, hover_id, _rotation) => {
+                    let error = "文档已切换".to_owned();
+                    log.push(error.clone());
+                    let report = log.format_and_write(&environment, true);
                     let _ = weak.upgrade_in_event_loop(move |window| {
                         window.set_report(report.into());
                         window.invoke_preview_ready(
                             request_revision,
                             index as i32,
                             hover_id,
-                            page.map(Image::from_rgba8).unwrap_or_default(),
+                            Image::default(),
                             error.into(),
                         );
                     });
                 }
-                Job::Thumbnail(request_revision, index, edge) => {
-                    let current = current.as_ref().filter(|_| revision == request_revision);
-                    if let Some((doc, _)) = current {
-                        if let Ok(dpi) = doc.thumbnail_dpi(index, edge) {
-                            let source = match doc {
-                                Document::Pdf(pdf) => thumbnails::Source::Pdf(Arc::clone(pdf)),
-                                Document::Ofd(ofd, _) => thumbnails::Source::Ofd(Arc::clone(ofd)),
-                            };
-                            if thumbnail_pool
-                                .send(thumbnails::Task {
-                                    revision,
-                                    index,
-                                    source,
-                                    dpi,
-                                })
-                                .is_ok()
-                            {
-                                continue;
-                            }
-                        }
-                    }
-                    thumbnails::complete(&weak, request_revision, index, None, begin);
+                Job::Thumbnail(request_revision, index, _edge) => {
+                    thumbnails::complete(&weak, request_revision, index, None, begin, false);
                 }
-                Job::Export(output, pages, format) => {
-                    let result = current
-                        .as_ref()
-                        .ok_or_else(|| "没有打开的文件".to_owned())
-                        .and_then(|(doc, source)| match format {
-                            ExportFormat::Pdf => extract::save_pdf(doc, source, &output, &pages),
-                            ExportFormat::Ofd => extract::save_ofd(doc, source, &output, &pages),
-                        });
-                    let status = match result {
-                        Ok(()) => format!("已导出 {} 页：{}", pages.len(), output.display()),
-                        Err(error) => error,
-                    };
+                Job::Export(..) => {
                     let _ = weak.upgrade_in_event_loop(move |window| {
-                        window.set_status(status.into());
+                        window.set_status("没有打开的文件".into());
                         window.set_busy(false);
                     });
                 }
@@ -264,7 +204,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
         }
     });
 
-    connect(&window, &sender);
+    connect(&window, &sender, viewport);
     if let Some(path) = initial {
         window.set_busy(true);
         let _ = sender.send(Job::Open(path));
@@ -275,8 +215,8 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     slint::run_event_loop()
 }
 
-fn connect(window: &MainWindow, sender: &Sender<Job>) {
-    let browser = browser::Browser::connect(window, sender.clone());
+fn connect(window: &MainWindow, sender: &Sender<Job>, viewport: Arc<thumbnails::ViewportTracker>) {
+    let browser = browser::Browser::connect_with_viewport(window, sender.clone(), viewport);
     let open = sender.clone();
     let weak = window.as_weak();
     window.on_open(move || {
@@ -361,25 +301,289 @@ fn show_report(weak: &Weak<MainWindow>, text: &str) {
     let _ = weak.upgrade_in_event_loop(move |window| window.set_report(text.into()));
 }
 
-fn write_report(log: &str, environment: &str) -> String {
-    let text = format!("{}\n\n{environment}", log.trim_start());
-    let _ = std::fs::write(report::file(), &text);
-    text
+#[derive(Default)]
+struct DiagnosticLog {
+    entries: VecDeque<String>,
 }
 
-fn pixel_buffer(page: PageImage) -> SharedPixelBuffer<Rgba8Pixel> {
-    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&page.rgba, page.width, page.height)
+impl DiagnosticLog {
+    fn push(&mut self, entry: String) {
+        if self.entries.len() >= MAX_LOG_LINES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn format_and_write(&self, environment: &str, persist: bool) -> String {
+        let mut text = String::new();
+        for (i, line) in self.entries.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        let full = if text.is_empty() {
+            environment.to_owned()
+        } else {
+            format!("{text}\n\n{environment}")
+        };
+        if persist {
+            let _ = std::fs::write(report::file(), &full);
+        }
+        full
+    }
 }
 
-type CachedPreview = ((usize, u32), SharedPixelBuffer<Rgba8Pixel>);
+struct PreviewCache {
+    entries: VecDeque<((usize, u32), SharedPixelBuffer<Rgb8Pixel>)>,
+    max_entries: usize,
+    max_bytes: usize,
+    bytes: usize,
+}
 
-fn preview(
-    recent: &mut VecDeque<CachedPreview>,
+impl PreviewCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_entries,
+            max_bytes,
+            bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: (usize, u32)) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
+        let pos = self.entries.iter().position(|(old, _)| *old == key)?;
+        let entry = self.entries.remove(pos).unwrap();
+        let buffer = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(buffer)
+    }
+
+    fn insert(&mut self, key: (usize, u32), buffer: SharedPixelBuffer<Rgb8Pixel>) {
+        let entry_bytes = buffer.as_bytes().len();
+        if self.max_entries == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(old, _)| *old == key) {
+            let removed = self.entries.remove(pos).unwrap();
+            self.bytes = self.bytes.saturating_sub(removed.1.as_bytes().len());
+        }
+        while self.entries.len() >= self.max_entries || self.bytes + entry_bytes > self.max_bytes {
+            let Some((_, oldest)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.as_bytes().len());
+        }
+        self.bytes += entry_bytes;
+        self.entries.push_back((key, buffer));
+    }
+}
+
+enum SessionEnd {
+    Switch((Document, PathBuf)),
+    Disconnected,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_document(
+    path: PathBuf,
+    revision: &mut i32,
+    active_revision: &AtomicI32,
+    thumbnail_pool: &thumbnails::Pool,
+    weak: &Weak<MainWindow>,
+    environment: &str,
+    log: &mut DiagnosticLog,
+    begin: Instant,
+) -> Option<(Document, PathBuf)> {
+    match Document::open(&path) {
+        Ok(doc) => {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let count = doc.page_count();
+            let is_ofd = matches!(doc, Document::Ofd(..));
+            let ratios = doc.page_ratios();
+            *revision = revision.wrapping_add(1);
+            let current_rev = *revision;
+            active_revision.store(current_rev, Ordering::Relaxed);
+            thumbnail_pool.discard_stale(current_rev);
+
+            log.push(format!(
+                "{name}\n打开 {count} 页：{} ms",
+                begin.elapsed().as_millis()
+            ));
+            let report = log.format_and_write(environment, true);
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.invoke_document_opened(
+                    current_rev,
+                    Rc::new(slint::VecModel::from(ratios)).into(),
+                    is_ofd,
+                );
+                window.set_file_name(name.into());
+                window.set_page_ranges("".into());
+                window.set_selected_count(0);
+                window.invoke_reset_thumbnail_scroll();
+                window.set_page_count(count as i32);
+                window.set_source_page_count(count as i32);
+                window.set_can_undo(false);
+                window.set_can_redo(false);
+                window.set_pages_modified(false);
+                window.set_is_ofd(is_ofd);
+                window.set_report(report.into());
+                window.set_status("".into());
+                window.set_busy(false);
+                window.invoke_thumbnail_window_changed();
+            });
+            Some((doc, path))
+        }
+        Err(error) => {
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.set_status(error.into());
+                window.set_busy(false);
+            });
+            None
+        }
+    }
+}
+
+/// 在当前文档作用域内运行后台循环，使 `RenderCache<'a>` 安全绑定到 `&'a Document` 且空闲自动释放。
+#[allow(clippy::too_many_arguments)]
+fn run_document_session(
     doc: &Document,
+    source: &Path,
+    revision: &mut i32,
+    active_revision: &AtomicI32,
+    thumbnail_pool: &thumbnails::Pool,
+    receiver: &Receiver<Job>,
+    weak: &Weak<MainWindow>,
+    environment: &str,
+    log: &mut DiagnosticLog,
+) -> SessionEnd {
+    let mut previews = PreviewCache::new(PREVIEW_CACHE_LIMIT, PREVIEW_CACHE_MAX_BYTES);
+    let mut pdf_cache: Option<(usize, RenderCache<'_>)> = None;
+
+    loop {
+        let job = if pdf_cache.is_some() {
+            match receiver.recv_timeout(WORKER_IDLE_TRIM_TTL) {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => {
+                    pdf_cache = None;
+                    memory::trim();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return SessionEnd::Disconnected,
+            }
+        } else {
+            match receiver.recv() {
+                Ok(job) => job,
+                Err(_) => return SessionEnd::Disconnected,
+            }
+        };
+        let begin = Instant::now();
+        match job {
+            Job::Open(path) => {
+                if let Some(opened) = open_document(
+                    path,
+                    revision,
+                    active_revision,
+                    thumbnail_pool,
+                    weak,
+                    environment,
+                    log,
+                    begin,
+                ) {
+                    return SessionEnd::Switch(opened);
+                }
+            }
+            Job::Preview(request_revision, index, size, hover_id, rotation) => {
+                let page = if *revision == request_revision {
+                    preview(&mut previews, &mut pdf_cache, doc, index, size, rotation)
+                } else {
+                    Err("文档已切换".to_owned())
+                };
+                let error = match &page {
+                    Ok(pixels) => {
+                        log.push(format!(
+                            "预览第 {}/{} 页：{} ms，{}×{} px（可用 {}×{} px）",
+                            index + 1,
+                            doc.page_count(),
+                            begin.elapsed().as_millis(),
+                            pixels.width(),
+                            pixels.height(),
+                            size.width,
+                            size.height,
+                        ));
+                        String::new()
+                    }
+                    Err(error) => {
+                        log.push(error.clone());
+                        error.clone()
+                    }
+                };
+                let report = log.format_and_write(environment, !error.is_empty());
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    window.set_report(report.into());
+                    window.invoke_preview_ready(
+                        request_revision,
+                        index as i32,
+                        hover_id,
+                        page.map(Image::from_rgb8).unwrap_or_default(),
+                        error.into(),
+                    );
+                });
+            }
+            Job::Thumbnail(request_revision, index, edge) => {
+                if *revision == request_revision {
+                    if let Ok(dpi) = doc.thumbnail_dpi(index, edge) {
+                        let source = match doc {
+                            Document::Pdf(pdf) => thumbnails::Source::Pdf(Arc::clone(pdf)),
+                            Document::Ofd(ofd, _) => thumbnails::Source::Ofd(Arc::clone(ofd)),
+                        };
+                        if thumbnail_pool
+                            .send(thumbnails::Task {
+                                revision: *revision,
+                                index,
+                                source,
+                                dpi,
+                            })
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                    }
+                }
+                thumbnails::complete(weak, request_revision, index, None, begin, false);
+            }
+            Job::Export(output, pages, format) => {
+                let result = match format {
+                    ExportFormat::Pdf => extract::save_pdf(doc, source, &output, &pages),
+                    ExportFormat::Ofd => extract::save_ofd(doc, source, &output, &pages),
+                };
+                // 导出阶段产生的 lopdf/ofdrw 临时对象树已释放，主动归还空闲堆页。
+                memory::trim();
+                let status = match result {
+                    Ok(()) => format!("已导出 {} 页：{}", pages.len(), output.display()),
+                    Err(error) => error,
+                };
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    window.set_status(status.into());
+                    window.set_busy(false);
+                });
+            }
+        }
+    }
+}
+
+fn preview<'a>(
+    recent: &mut PreviewCache,
+    pdf_cache: &mut Option<(usize, RenderCache<'a>)>,
+    doc: &'a Document,
     index: usize,
     size: PreviewSize,
     rotation: Rotation,
-) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
+) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
     let fitted_size = if rotation.swaps_axes() {
         PreviewSize {
             width: size.height,
@@ -390,21 +594,26 @@ fn preview(
     };
     let dpi = doc.preview_dpi(index, fitted_size)?;
     let key = (index, dpi.to_bits());
-    let base = if let Some(position) = recent.iter().position(|(old, _)| *old == key) {
-        let entry = recent.remove(position).unwrap();
-        let buffer = entry.1.clone();
-        recent.push_back(entry);
+    let base = if let Some(buffer) = recent.get(key) {
         buffer
     } else {
-        let page = doc.render(index, dpi)?;
-        let cacheable = page.rgba.len() <= PREVIEW_CACHE_MAX_BYTES;
-        let buffer = pixel_buffer(page);
-        if cacheable {
-            if recent.len() >= PREVIEW_CACHE_LIMIT {
-                recent.pop_front();
+        let buffer = match doc {
+            Document::Pdf(_) => {
+                let need_reset =
+                    !matches!(pdf_cache, Some((uses, _)) if *uses < PREVIEW_RENDER_CACHE_RESET);
+                if need_reset {
+                    *pdf_cache = Some((0, RenderCache::new()));
+                }
+                let (uses, cache) = pdf_cache.as_mut().unwrap();
+                *uses += 1;
+                doc.render_rgb8(index, dpi, cache)?
             }
-            recent.push_back((key, buffer.clone()));
-        }
+            Document::Ofd(..) => {
+                *pdf_cache = None;
+                doc.render_rgb8(index, dpi, &RenderCache::new())?
+            }
+        };
+        recent.insert(key, buffer.clone());
         buffer
     };
     Ok(rotate_pixel_buffer(&base, rotation))
@@ -459,7 +668,8 @@ fn rotate_pixel_buffer<T: Copy + Default>(
 
 #[cfg(test)]
 mod tests {
-    use super::initial_file;
+    use super::{initial_file, PreviewCache};
+    use slint::{Rgb8Pixel, SharedPixelBuffer};
     use std::path::PathBuf;
 
     #[test]
@@ -467,5 +677,25 @@ mod tests {
         let args = vec!["-psn_0_12345".into(), "demo.ofd".into()];
         assert_eq!(initial_file(&args), Some(PathBuf::from("demo.ofd")));
         assert_eq!(initial_file(&["-psn_0_12345".into()]), None);
+    }
+
+    #[test]
+    fn preview_cache_enforces_total_byte_budget_and_lru() {
+        // 每张 10x10 RGB8 = 300 字节；总预算 650 字节最多容纳 2 张。
+        let mut cache = PreviewCache::new(4, 650);
+        let mk = || SharedPixelBuffer::<Rgb8Pixel>::new(10, 10);
+        cache.insert((0, 72), mk());
+        cache.insert((1, 72), mk());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 600);
+
+        // 访问第 0 页刷新 LRU，随后插入第 2 页应淘汰第 1 页而非第 0 页。
+        assert!(cache.get((0, 72)).is_some());
+        cache.insert((2, 72), mk());
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.bytes <= 650);
+        assert!(cache.get((0, 72)).is_some());
+        assert!(cache.get((1, 72)).is_none());
+        assert!(cache.get((2, 72)).is_some());
     }
 }
