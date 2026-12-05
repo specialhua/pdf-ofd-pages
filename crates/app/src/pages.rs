@@ -214,6 +214,16 @@ impl PageList {
         true
     }
 
+    pub fn remove_at(&mut self, slot: usize) -> bool {
+        if slot >= self.entries.len() {
+            return false;
+        }
+        self.push_undo();
+        self.entries.remove(slot);
+        self.last_clicked = None;
+        true
+    }
+
     pub fn remove_selected(&mut self) -> usize {
         let count = self.selected_count();
         if count == 0 {
@@ -351,6 +361,12 @@ mod tests {
         assert_eq!(pages.entries.len(), 2);
         assert_eq!(pages.entries[0].source_index, 3);
         assert_eq!(pages.entries[1].source_index, 2);
+
+        // Single-page removal is also undoable.
+        assert!(pages.remove_at(0));
+        assert_eq!(pages.entries.len(), 1);
+        assert!(pages.undo());
+        assert_eq!(pages.entries.len(), 2);
 
         // Reset restores initial 4 pages, and undo brings the edited state back.
         assert!(pages.reset());

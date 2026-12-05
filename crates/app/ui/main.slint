@@ -1,4 +1,4 @@
-import { AboutSlint, Button, CheckBox, LineEdit, ScrollView, SpinBox, Palette } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, ScrollView, SpinBox, Palette } from "std-widgets.slint";
 
 export struct Thumbnail {
     index: int,
@@ -23,17 +23,194 @@ export struct ThumbnailBounds {
     bottom: length,
 }
 
+component ToolIcon inherits Rectangle {
+    in property <string> kind;
+    in property <color> stroke-color: Palette.foreground;
+    in property <length> stroke-size: 1.8px;
+
+    background: transparent;
+
+    if root.kind == "rotate-ccw": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 3 12 a 9 9 0 1 0 3 -6.7 L 3 8 M 3 3 v 5 h 5";
+    }
+    if root.kind == "rotate-cw": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 21 12 a 9 9 0 1 1 -3 -6.7 L 21 8 M 21 3 v 5 h -5";
+    }
+    if root.kind == "trash": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 3 6 h 18 M 8 6 V 4 a 1 1 0 0 1 1 -1 h 6 a 1 1 0 0 1 1 1 v 2 M 19 6 v 14 a 2 2 0 0 1 -2 2 H 7 a 2 2 0 0 1 -2 -2 V 6 M 10 11 v 6 M 14 11 v 6";
+    }
+    if root.kind == "undo": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 9 14 L 4 9 l 5 -5 M 4 9 h 10.5 a 5.5 5.5 0 0 1 0 11 H 11";
+    }
+    if root.kind == "redo": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 15 14 l 5 -5 l -5 -5 M 20 9 H 9.5 a 5.5 5.5 0 0 0 0 11 H 13";
+    }
+    if root.kind == "reset": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 21 12 a 9 9 0 0 0 -9 -9 a 9.75 9.75 0 0 0 -6.74 2.74 L 3 8 M 3 3 v 5 h 5 M 3 12 a 9 9 0 0 0 9 9 a 9.75 9.75 0 0 0 6.74 -2.74 L 21 16 M 16 16 h 5 v 5";
+    }
+    if root.kind == "check": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: 2.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 5 12.5 L 10 17.5 L 19 6.5";
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tooltip;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> flat: false;
+    in property <length> icon-size: 16px;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+    callback tip(bool, string, length, length);
+
+    border-radius: 5px;
+    border-width: root.flat ? 0px : 1px;
+    border-color: root.flat ? transparent : Palette.border;
+    background: !root.enabled
+        ? (root.flat ? transparent : Palette.control-background)
+        : ta.pressed
+            ? (root.danger ? #d94141.with-alpha(0.28) : Palette.accent-background.with-alpha(0.24))
+            : ta.has-hover
+                ? (root.danger ? #d94141.with-alpha(0.18) : Palette.foreground.with-alpha(0.11))
+                : (root.flat ? transparent : Palette.control-background);
+    opacity: root.enabled ? 1.0 : 0.38;
+
+    animate background { duration: 100ms; }
+
+    ToolIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        kind: root.icon;
+        stroke-color: (root.danger && root.enabled && ta.has-hover) ? #e05252 : Palette.foreground;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+        changed has-hover => {
+            if root.tooltip != "" {
+                let pos = self.absolute-position;
+                root.tip(self.has-hover, root.tooltip, pos.x + self.width / 2, pos.y + self.height);
+            }
+        }
+    }
+}
+
+component Divider inherits Rectangle {
+    width: 1px;
+    height: 20px;
+    background: Palette.border;
+    opacity: 0.7;
+}
+
 component PageTile inherits Rectangle {
     in property <Thumbnail> thumbnail;
     in property <bool> enabled;
     callback toggle();
     callback rotate(bool);
+    callback remove();
     callback hover(bool, length, length, ThumbnailBounds);
     callback drag-start(int);
     callback drag-move(int, length, length);
     callback drag-end(int);
+    callback tip(bool, string, length, length);
 
     private property <bool> is-dragging: false;
+    private property <bool> show-actions: !root.thumbnail.dragging && !root.is-dragging && (
+        pointer.has-hover
+        || footer-ta.has-hover
+        || check-ta.has-hover
+        || btn-ccw.hovered
+        || btn-del.hovered
+        || btn-cw.hovered
+    );
+    private property <string> page-label: root.thumbnail.source-page == root.thumbnail.index + 1
+        ? "\{root.thumbnail.index + 1}"
+        : "\{root.thumbnail.index + 1} (原\{root.thumbnail.source-page})";
 
     // 拖拽插入位置高亮指示线
     if root.thumbnail.drop-before: Rectangle {
@@ -140,36 +317,126 @@ component PageTile inherits Rectangle {
             }
         }
     }
-    HorizontalLayout {
+
+    // 底部区域：页码始终居中保持不动；鼠标指向卡片时，在页码前淡入勾选框，右侧淡入“左旋 / 删除 / 右旋”
+    Rectangle {
         x: 0px;
         y: root.thumbnail.row-paper-height + 4px;
         width: parent.width;
         height: 26px;
-        spacing: 2px;
-        CheckBox {
-            horizontal-stretch: 1;
-            text: root.thumbnail.source-page == root.thumbnail.index + 1
-                ? "\{root.thumbnail.index + 1}"
-                : "\{root.thumbnail.index + 1} (原\{root.thumbnail.source-page})";
-            checked: root.thumbnail.selected;
+        background: transparent;
+
+        private property <bool> fits-page-actions: page-text.x + page-text.width + 4px <= parent.width - 64px;
+
+        footer-ta := TouchArea {
             enabled: root.enabled;
-            toggled => { root.toggle(); }
         }
-        if root.width >= 115px: Button {
-            text: "↺";
-            width: 26px;
-            height: 24px;
-            enabled: root.enabled;
-            clicked => { root.rotate(false); }
+
+        // 页码永远固定居中，不随悬停移动，零闪烁
+        page-text := Text {
+            x: (parent.width - self.width) / 2;
+            y: 0px;
+            width: min(self.preferred-width, parent.width - 24px);
+            height: parent.height;
+            text: root.page-label;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            color: root.thumbnail.selected ? Palette.accent-background : Palette.foreground;
+            font-weight: root.thumbnail.selected ? 700 : 400;
         }
-        if root.width >= 115px: Button {
-            text: "↻";
-            width: 26px;
-            height: 24px;
-            enabled: root.enabled;
-            clicked => { root.rotate(true); }
+
+        // 紧贴在居中页码正左前方淡入的勾选框（点击勾选框或页码均可切换）
+        Rectangle {
+            x: max(0px, page-text.x - 22px);
+            y: 0px;
+            width: (page-text.x + page-text.width) - self.x;
+            height: parent.height;
+            background: transparent;
+
+            check-ta := TouchArea {
+                enabled: root.enabled && root.show-actions;
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.toggle(); }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border-width: 1.5px;
+                border-color: root.thumbnail.selected ? Palette.accent-background : Palette.foreground.with-alpha(0.65);
+                background: root.thumbnail.selected ? Palette.accent-background : transparent;
+                opacity: root.show-actions ? 1.0 : 0.0;
+                animate opacity { duration: 120ms; easing: ease-out; }
+
+                if root.thumbnail.selected: ToolIcon {
+                    x: 2px;
+                    y: 2px;
+                    width: 12px;
+                    height: 12px;
+                    kind: "check";
+                    stroke-color: Palette.accent-foreground;
+                }
+            }
+        }
+
+        // 右侧淡入：左旋、删除、右旋
+        Rectangle {
+            visible: parent.fits-page-actions;
+            x: parent.width - 64px;
+            y: 0px;
+            width: 64px;
+            height: parent.height;
+            background: transparent;
+            opacity: root.show-actions ? 1.0 : 0.0;
+            animate opacity { duration: 120ms; easing: ease-out; }
+
+            btn-ccw := IconButton {
+                x: 0px;
+                y: 3px;
+                width: 20px;
+                height: 20px;
+                icon: "rotate-ccw";
+                icon-size: 13px;
+                flat: true;
+                tooltip: "逆时针旋转 90°";
+                enabled: root.enabled && root.show-actions;
+                clicked => { root.rotate(false); }
+                tip(show, text, x, y) => { root.tip(show, text, x, y); }
+            }
+            btn-del := IconButton {
+                x: 22px;
+                y: 3px;
+                width: 20px;
+                height: 20px;
+                icon: "trash";
+                icon-size: 13px;
+                flat: true;
+                danger: true;
+                tooltip: "移除此页";
+                enabled: root.enabled && root.show-actions;
+                clicked => { root.remove(); }
+                tip(show, text, x, y) => { root.tip(show, text, x, y); }
+            }
+            btn-cw := IconButton {
+                x: 44px;
+                y: 3px;
+                width: 20px;
+                height: 20px;
+                icon: "rotate-cw";
+                icon-size: 13px;
+                flat: true;
+                tooltip: "顺时针旋转 90°";
+                enabled: root.enabled && root.show-actions;
+                clicked => { root.rotate(true); }
+                tip(show, text, x, y) => { root.tip(show, text, x, y); }
+            }
         }
     }
+
     function update-hover() {
         let origin = pointer.absolute-position;
         root.hover(pointer.has-hover, origin.x + pointer.mouse-x, origin.y + pointer.mouse-y, {
@@ -225,6 +492,11 @@ export component MainWindow inherits Window {
     out property <bool> range-input-focused: range-edit.has-focus;
     in property <length> grid-content-height;
 
+    private property <bool> tooltip-visible: false;
+    private property <string> tooltip-text: "";
+    private property <length> tooltip-x: 0px;
+    private property <length> tooltip-y: 0px;
+
     in property <bool> preview-visible;
     in property <image> preview-image;
     in property <float> preview-aspect: 0.707;
@@ -268,6 +540,7 @@ export component MainWindow inherits Window {
     callback export-selection(bool);
     callback toggle-page(int);
     callback rotate-page(int, bool);
+    callback remove-page(int);
     callback rotate-selected(bool);
     callback remove-selected();
     callback undo();
@@ -291,23 +564,52 @@ export component MainWindow inherits Window {
     callback scroll-thumbnail-grid(length);
     scroll-thumbnail-grid(top) => { grid.content-y = -top; }
 
-    changed grid-scroll-top => { root.grid-moved(); }
+    function set-tooltip(show: bool, text: string, x: length, y: length) {
+        if show {
+            root.tooltip-text = text;
+            root.tooltip-x = x;
+            root.tooltip-y = y;
+            root.tooltip-visible = true;
+        } else if root.tooltip-text == text {
+            root.tooltip-visible = false;
+        }
+    }
+
+    changed grid-scroll-top => {
+        root.tooltip-visible = false;
+        root.grid-moved();
+    }
     changed grid-columns => { root.grid-moved(); }
     changed paper-width => { root.grid-moved(); }
     changed grid-view-height => { root.thumbnail-window-changed(); }
-    changed width => { root.cancel-preview(); }
-    changed height => { root.cancel-preview(); }
-    changed show-diagnostics => { root.cancel-preview(); }
+    changed width => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+    }
+    changed height => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+    }
+    changed show-diagnostics => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+    }
     changed busy => {
-        if root.busy { root.cancel-preview(); }
+        if root.busy {
+            root.tooltip-visible = false;
+            root.cancel-preview();
+        }
         root.thumbnail-window-changed();
     }
 
     VerticalLayout {
         padding: 12px;
         spacing: 8px;
+
+        // 顶部第一行：打开文件 + 文档信息 | 分区 1：预览显示设置
         HorizontalLayout {
             spacing: 8px;
+            alignment: stretch;
             Button { text: "打开文件"; primary: true; enabled: !root.busy; clicked => { root.open(); } }
             Text { text: root.file-name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
             if root.source-page-count > 0: Text {
@@ -315,86 +617,120 @@ export component MainWindow inherits Window {
                     ? "共 \{root.page-count} 页"
                     : "当前 \{root.page-count} / 原 \{root.source-page-count} 页";
                 vertical-alignment: center;
+                opacity: 0.85;
             }
-            Text { text: "每行页数"; vertical-alignment: center; }
-            SpinBox {
-                minimum: 1;
-                maximum: 20;
-                value <=> root.requested-columns;
-                horizontal-stretch: 0;
+            Divider { }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+                Text { text: "显示"; vertical-alignment: center; }
+                SpinBox {
+                    minimum: 1;
+                    maximum: 20;
+                    width: 78px;
+                    value <=> root.requested-columns;
+                    horizontal-stretch: 0;
+                }
+                Text { text: "列"; vertical-alignment: center; }
             }
             Button {
                 text: root.show-diagnostics ? "返回页面" : "诊断";
                 clicked => { root.show-diagnostics = !root.show-diagnostics; }
             }
         }
+
+        // 顶部第二行：最左为页面整理图标区，最右为选页操作区
         HorizontalLayout {
-            spacing: 8px;
-            range-edit := LineEdit {
-                text <=> root.page-ranges;
-                placeholder-text: "页码范围，例如 1-3,5";
-                enabled: root.page-count > 0 && !root.busy;
-                horizontal-stretch: 1;
-                accepted => { root.add-page-ranges(); }
+            spacing: 10px;
+            alignment: stretch;
+
+            // 最左：左转、右转、移除所选 | 撤销、重做、还原（简洁图标 + 悬停文字提示）
+            HorizontalLayout {
+                spacing: 5px;
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "rotate-ccw";
+                    tooltip: "逆时针旋转所选页 90°";
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.rotate-selected(false); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "rotate-cw";
+                    tooltip: "顺时针旋转所选页 90°";
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.rotate-selected(true); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "trash";
+                    danger: true;
+                    tooltip: "移除所选页面";
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.remove-selected(); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
+                Divider { }
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "undo";
+                    tooltip: "撤销 (Ctrl/Cmd+Z)";
+                    enabled: root.can-undo && !root.busy;
+                    clicked => { root.undo(); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "redo";
+                    tooltip: "重做 (Ctrl/Cmd+Shift+Z)";
+                    enabled: root.can-redo && !root.busy;
+                    clicked => { root.redo(); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
+                IconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: "reset";
+                    tooltip: "还原原始页序与方向";
+                    enabled: root.pages-modified && !root.busy;
+                    clicked => { root.reset-pages(); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                }
             }
-            Button { text: "追加"; enabled: root.page-count > 0 && !root.busy; clicked => { root.add-page-ranges(); } }
-            Button { text: "全选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.select-all(true); } }
-            Button { text: "清空"; enabled: (root.selected-count > 0 || root.page-ranges != "") && !root.busy; clicked => { root.select-all(false); } }
-            Button { text: "反选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.invert-selection(); } }
-            Text { text: "已选 \{root.selected-count} 页"; vertical-alignment: center; }
-            Button {
-                text: "导出 PDF";
-                enabled: root.page-count > 0 && !root.busy;
-                clicked => { root.export-selection(false); }
-            }
-            if root.is-ofd: Button {
-                text: "导出 OFD";
-                enabled: root.page-count > 0 && !root.busy;
-                clicked => { root.export-selection(true); }
+
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+            // 最右：[ 范围输入 ] 追加、全选、反选、清空 + 已选页数
+            HorizontalLayout {
+                spacing: 6px;
+                range-edit := LineEdit {
+                    width: 148px;
+                    text <=> root.page-ranges;
+                    placeholder-text: "1-3,5";
+                    enabled: root.page-count > 0 && !root.busy;
+                    horizontal-stretch: 0;
+                    accepted => { root.add-page-ranges(); }
+                }
+                Button { text: "追加"; enabled: root.page-count > 0 && !root.busy; clicked => { root.add-page-ranges(); } }
+                Button { text: "全选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.select-all(true); } }
+                Button { text: "反选"; enabled: root.page-count > 0 && !root.busy; clicked => { root.invert-selection(); } }
+                Button { text: "清空"; enabled: (root.selected-count > 0 || root.page-ranges != "") && !root.busy; clicked => { root.select-all(false); } }
+                Text {
+                    text: "已选 \{root.selected-count} 页";
+                    vertical-alignment: center;
+                    opacity: 0.8;
+                }
             }
         }
-        if root.source-page-count > 0: HorizontalLayout {
-            spacing: 8px;
-            Button {
-                text: "↺ 左转 90°";
-                enabled: root.selected-count > 0 && !root.busy;
-                clicked => { root.rotate-selected(false); }
-            }
-            Button {
-                text: "↻ 右转 90°";
-                enabled: root.selected-count > 0 && !root.busy;
-                clicked => { root.rotate-selected(true); }
-            }
-            Button {
-                text: "移除所选";
-                enabled: root.selected-count > 0 && !root.busy;
-                clicked => { root.remove-selected(); }
-            }
-            Button {
-                text: "撤销";
-                enabled: root.can-undo && !root.busy;
-                clicked => { root.undo(); }
-            }
-            Button {
-                text: "重做";
-                enabled: root.can-redo && !root.busy;
-                clicked => { root.redo(); }
-            }
-            Button {
-                text: "还原原序";
-                enabled: root.pages-modified && !root.busy;
-                clicked => { root.reset-pages(); }
-            }
-            Text {
-                text: "拖拽页面可调序 · Shift+点击连选 · 未勾选时导出全部整理结果";
-                vertical-alignment: center;
-                horizontal-alignment: right;
-                horizontal-stretch: 1;
-                opacity: 0.72;
-                font-size: 12px;
-                overflow: elide;
-            }
-        }
+
+        // 主内容区：缩略图网格 / 诊断信息
         Rectangle {
             vertical-stretch: 1;
             background: Palette.alternate-background;
@@ -417,12 +753,14 @@ export component MainWindow inherits Window {
                     enabled: !root.busy && !root.show-diagnostics;
                     toggle => { root.toggle-page(thumb.index); }
                     rotate(cw) => { root.rotate-page(thumb.index, cw); }
+                    remove => { root.remove-page(thumb.index); }
                     hover(inside, x, y, paper) => {
                         root.hover-thumbnail(thumb.index, inside, x, y, paper);
                     }
                     drag-start(slot) => { root.drag-start(slot); }
                     drag-move(slot, x, y) => { root.drag-move(slot, x, y); }
                     drag-end(slot) => { root.drag-end(slot); }
+                    tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
                 }
             }
             if root.show-diagnostics: VerticalLayout {
@@ -445,10 +783,28 @@ export component MainWindow inherits Window {
                 AboutSlint { height: 70px; }
             }
         }
-        Text {
-            text: root.status;
-            vertical-alignment: center;
-            wrap: word-wrap;
+
+        // 底部栏：左侧状态信息，右下角统一导出操作
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.status;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.source-page-count > 0: Button {
+                text: "导出 PDF";
+                primary: !root.is-ofd;
+                enabled: root.page-count > 0 && !root.busy;
+                clicked => { root.export-selection(false); }
+            }
+            if root.source-page-count > 0 && root.is-ofd: Button {
+                text: "导出 OFD";
+                primary: true;
+                enabled: root.page-count > 0 && !root.busy;
+                clicked => { root.export-selection(true); }
+            }
         }
     }
 
@@ -470,6 +826,31 @@ export component MainWindow inherits Window {
             image-fit: contain;
             image-rendering: smooth;
             source: root.preview-image;
+        }
+    }
+
+    // 图标按钮悬停文字提示气泡（使用 100% 不透明底色 + 阴影，常驻窗口最顶层避免被白底缩略图透出或遮挡）
+    Rectangle {
+        visible: root.tooltip-visible && root.tooltip-text != "" && !root.preview-visible;
+        width: tip-label.preferred-width + 16px;
+        height: 26px;
+        x: clamp(root.tooltip-x - self.width / 2, 8px, root.width - self.width - 8px);
+        y: root.tooltip-y + 6px + self.height > root.height - 8px
+            ? root.tooltip-y - self.height - 32px
+            : root.tooltip-y + 6px;
+        background: Palette.color-scheme == ColorScheme.dark ? #2b2b2b : #ffffff;
+        border-width: 1px;
+        border-color: Palette.color-scheme == ColorScheme.dark ? #555555 : #cccccc;
+        border-radius: 5px;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #00000055;
+        tip-label := Text {
+            text: root.tooltip-text;
+            color: Palette.color-scheme == ColorScheme.dark ? #f5f5f5 : #1f1f1f;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }

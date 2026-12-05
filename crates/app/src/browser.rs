@@ -478,6 +478,15 @@ impl Browser {
         });
 
         let view = Rc::clone(&browser);
+        window.on_remove_page(move |slot| {
+            view.cancel_preview();
+            let slot = slot as usize;
+            if view.state.borrow_mut().pages.remove_at(slot) {
+                view.layout_mutated(&format!("已移除第 {} 页（可点撤销恢复）", slot + 1));
+            }
+        });
+
+        let view = Rc::clone(&browser);
         window.on_remove_selected(move || {
             view.cancel_preview();
             let count = view.state.borrow_mut().pages.remove_selected();
@@ -1454,5 +1463,13 @@ mod tests {
         assert_eq!(window.get_thumbnails().row_data(0).unwrap().source_page, 1);
         assert_eq!(window.get_thumbnails().row_data(0).unwrap().rotation, 90);
         assert!(window.get_can_redo());
+
+        // Single-page remove deletes slot 1 and can be undone.
+        window.invoke_remove_page(1);
+        assert_eq!(window.get_page_count(), 2);
+        assert_eq!(window.get_thumbnails().row_data(1).unwrap().source_page, 3);
+        window.invoke_undo();
+        assert_eq!(window.get_page_count(), 3);
+        assert_eq!(window.get_thumbnails().row_data(1).unwrap().source_page, 2);
     }
 }
