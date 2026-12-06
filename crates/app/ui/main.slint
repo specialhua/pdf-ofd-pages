@@ -1,4 +1,4 @@
-import { AboutSlint, Button, LineEdit, ScrollView, SpinBox, Palette } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 
 export struct Thumbnail {
     index: int,
@@ -128,6 +128,34 @@ component ToolIcon inherits Rectangle {
         fill: transparent;
         commands: "M 5 12.5 L 10 17.5 L 19 6.5";
     }
+    if root.kind == "chevron-up": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 6 15 L 12 9 L 18 15";
+    }
+    if root.kind == "chevron-down": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 6 9 L 12 15 L 18 9";
+    }
 }
 
 component IconButton inherits Rectangle {
@@ -182,9 +210,15 @@ component IconButton inherits Rectangle {
 
 component Divider inherits Rectangle {
     width: 1px;
-    height: 20px;
-    background: Palette.border;
-    opacity: 0.7;
+    background: transparent;
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 1px;
+        height: 20px;
+        background: Palette.border;
+        opacity: 0.7;
+    }
 }
 
 component PageTile inherits Rectangle {
@@ -621,18 +655,51 @@ export component MainWindow inherits Window {
                 opacity: 0.85;
             }
             Divider { }
-            HorizontalLayout {
-                spacing: 4px;
+            VerticalLayout {
                 alignment: center;
-                Text { text: "显示"; vertical-alignment: center; }
-                SpinBox {
-                    minimum: 1;
-                    maximum: 20;
-                    width: 78px;
-                    value <=> root.requested-columns;
-                    horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "显示列数：";
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 34px;
+                        height: 28px;
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: Palette.control-background;
+                        Text {
+                            text: "\{root.requested-columns}";
+                            color: Palette.foreground;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    IconButton {
+                        width: 28px;
+                        height: 28px;
+                        icon: "chevron-up";
+                        tooltip: "增加显示列数";
+                        enabled: root.requested-columns < 20;
+                        clicked => {
+                            root.requested-columns = min(20, root.requested-columns + 1);
+                        }
+                        tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                    }
+                    IconButton {
+                        width: 28px;
+                        height: 28px;
+                        icon: "chevron-down";
+                        tooltip: "减少显示列数";
+                        enabled: root.requested-columns > 1;
+                        clicked => {
+                            root.requested-columns = max(1, root.requested-columns - 1);
+                        }
+                        tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                    }
                 }
-                Text { text: "列"; vertical-alignment: center; }
             }
             Button {
                 text: root.show-diagnostics ? "返回页面" : "诊断";
