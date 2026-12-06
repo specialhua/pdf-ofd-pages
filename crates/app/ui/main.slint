@@ -615,6 +615,7 @@ export component MainWindow inherits Window {
 
     callback open();
     callback export-selection(bool);
+    callback export-diagnostics();
     callback toggle-page(int);
     callback rotate-page(int, bool);
     callback remove-page(int);
@@ -835,10 +836,6 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            Button {
-                text: root.show-diagnostics ? "返回页面" : "诊断";
-                clicked => { root.show-diagnostics = !root.show-diagnostics; }
-            }
         }
 
         // 顶部第二行：最左为页面整理图标区，最右为选页操作区
@@ -973,7 +970,20 @@ export component MainWindow inherits Window {
                 height: parent.height;
                 padding: 12px;
                 spacing: 8px;
-                Text { text: "耗时与环境"; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "耗时与环境";
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "导出诊断报告";
+                        enabled: !root.busy && (root.report != "" || root.thumbnail-report != "");
+                        clicked => { root.export-diagnostics(); }
+                    }
+                }
                 if root.thumbnail-report != "": Text { text: root.thumbnail-report; }
                 ScrollView {
                     vertical-stretch: 1;
@@ -989,9 +999,14 @@ export component MainWindow inherits Window {
             }
         }
 
-        // 底栏：左侧状态信息，右侧导出摘要、「只看这些页」与导出按钮
+        // 底栏：左下角诊断开关 + 状态信息，右侧导出摘要、「只看这些页」与导出按钮
         HorizontalLayout {
             spacing: 8px;
+            Button {
+                text: root.show-diagnostics ? "返回页面" : "诊断";
+                clicked => { root.show-diagnostics = !root.show-diagnostics; }
+            }
+            Divider { }
             Text {
                 text: root.status;
                 vertical-alignment: center;
@@ -1002,7 +1017,7 @@ export component MainWindow inherits Window {
                 text: root.export-summary;
                 vertical-alignment: center;
                 horizontal-stretch: 0;
-                max-width: 420px;
+                max-width: 360px;
                 overflow: elide;
                 color: root.export-only ? Palette.accent-background : Palette.foreground;
                 opacity: root.export-count > 0 ? 0.95 : 0.6;

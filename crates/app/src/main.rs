@@ -176,7 +176,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                 Job::Preview(request_revision, index, _size, hover_id, _rotation) => {
                     let error = "文档已切换".to_owned();
                     log.push(error.clone());
-                    let report = log.format_and_write(&environment, true);
+                    let report = log.format(&environment);
                     let _ = weak.upgrade_in_event_loop(move |window| {
                         window.set_report(report.into());
                         window.invoke_preview_ready(
@@ -295,6 +295,55 @@ fn connect(window: &MainWindow, sender: &Sender<Job>, viewport: Arc<thumbnails::
             }
         });
     });
+
+    let weak = window.as_weak();
+    window.on_export_diagnostics(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let content = build_diagnostics_export(
+            window.get_thumbnail_report().as_str(),
+            window.get_report().as_str(),
+        );
+        if content.trim().is_empty() {
+            window.set_status("暂无可导出的诊断信息".into());
+            return;
+        }
+        window.set_busy(true);
+        let weak = weak.clone();
+        // 与打开/导出共用 rfd 异步保存框，兼顾 Windows / macOS / Linux / UOS。
+        let picked = rfd::AsyncFileDialog::new()
+            .add_filter("TXT", &["txt"])
+            .set_file_name("pdf-ofd-pages-report.txt")
+            .save_file();
+        let _ = slint::spawn_local(async move {
+            let path = picked.await.map(|file| file.path().to_owned());
+            if let Some(window) = weak.upgrade() {
+                window.set_busy(false);
+                if let Some(mut path) = path {
+                    if path.extension().is_none() {
+                        path.set_extension("txt");
+                    }
+                    match std::fs::write(&path, content) {
+                        Ok(()) => {
+                            window.set_status(format!("已保存诊断报告：{}", path.display()).into())
+                        }
+                        Err(error) => {
+                            window.set_status(format!("无法保存诊断报告：{error}").into())
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn build_diagnostics_export(thumbnail_report: &str, report: &str) -> String {
+    if thumbnail_report.trim().is_empty() {
+        report.to_owned()
+    } else if report.trim().is_empty() {
+        format!("{thumbnail_report}\n")
+    } else {
+        format!("{thumbnail_report}\n\n{report}")
+    }
 }
 
 fn submit(window: &MainWindow, sender: &Sender<Job>, job: Job) {
@@ -324,7 +373,7 @@ impl DiagnosticLog {
         self.entries.push_back(entry);
     }
 
-    fn format_and_write(&self, environment: &str, persist: bool) -> String {
+    fn format(&self, environment: &str) -> String {
         let mut text = String::new();
         for (i, line) in self.entries.iter().enumerate() {
             if i > 0 {
@@ -332,15 +381,11 @@ impl DiagnosticLog {
             }
             text.push_str(line);
         }
-        let full = if text.is_empty() {
+        if text.is_empty() {
             environment.to_owned()
         } else {
             format!("{text}\n\n{environment}")
-        };
-        if persist {
-            let _ = std::fs::write(report::file(), &full);
         }
-        full
     }
 }
 
@@ -424,7 +469,7 @@ fn open_document(
                 "{name}\n打开 {count} 页：{} ms",
                 begin.elapsed().as_millis()
             ));
-            let report = log.format_and_write(environment, true);
+            let report = log.format(environment);
             let _ = weak.upgrade_in_event_loop(move |window| {
                 window.invoke_document_opened(
                     current_rev,
@@ -520,7 +565,7 @@ fn run_document_session(
                         error.clone()
                     }
                 };
-                let report = log.format_and_write(environment, !error.is_empty());
+                let report = log.format(environment);
                 let _ = weak.upgrade_in_event_loop(move |window| {
                     window.set_report(report.into());
                     window.invoke_preview_ready(

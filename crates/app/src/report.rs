@@ -18,45 +18,118 @@ fn run(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "未找到".into())
 }
 
-fn chinese_fonts(db: &fontdb::Database) -> String {
-    let mut chinese: Vec<_> = db
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
-        .filter(|name| {
-            name.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-                || [
-                    "CJK SC",
-                    "SimSun",
-                    "NSimSun",
-                    "SimHei",
-                    "Song",
-                    "Hei",
-                    "Kai",
-                    "Fang",
-                    "YaHei",
-                    "DengXian",
-                    "YouYuan",
-                    "LiSu",
-                    "UMing",
-                    "UKai",
-                    "PingFang",
-                    "STSong",
-                    "STHeiti",
-                    "STKaiti",
-                    "STFangsong",
-                    "Hiragino",
-                ]
-                .iter()
-                .any(|key| name.contains(key))
-        })
-        .collect();
+fn is_chinese_font(name: &str) -> bool {
+    name.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        || [
+            "CJK SC",
+            "CJK",
+            "Source Han",
+            "WenQuanYi",
+            "Fandol",
+            "SimSun",
+            "NSimSun",
+            "SimHei",
+            "Song",
+            "Hei",
+            "Kai",
+            "Fang",
+            "YaHei",
+            "DengXian",
+            "YouYuan",
+            "LiSu",
+            "UMing",
+            "UKai",
+            "PingFang",
+            "STSong",
+            "STHeiti",
+            "STKaiti",
+            "STFangsong",
+            "Hiragino",
+        ]
+        .iter()
+        .any(|key| name.contains(key))
+}
+
+fn summarize_chinese_fonts<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let mut chinese: Vec<&str> = names.into_iter().filter(|n| is_chinese_font(n)).collect();
     chinese.sort_unstable();
     chinese.dedup();
-    if chinese.is_empty() {
-        "无".into()
-    } else {
-        chinese.join("、")
-    }
+
+    let has = |pred: fn(&str, &str) -> bool| {
+        chinese.iter().any(|&name| {
+            let lower = name.to_ascii_lowercase();
+            pred(name, &lower)
+        })
+    };
+    let song = has(|name, lower| {
+        (name.contains('宋') && !name.contains("仿宋"))
+            || [
+                "simsun",
+                "stsong",
+                "songti",
+                "uming",
+                "serif cjk",
+                "han serif",
+                "fandolsong",
+                "shusong",
+                "xiaobiaosong",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+    });
+    let hei = has(|name, lower| {
+        name.contains('黑')
+            || name.contains("苹方")
+            || name.contains("等线")
+            || name.contains("文泉驿")
+            || [
+                "simhei",
+                "stheiti",
+                "heiti",
+                "yahei",
+                "dengxian",
+                "pingfang",
+                "hiragino sans",
+                "sans cjk",
+                "han sans",
+                "wenquanyi",
+                "fandolhei",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+    });
+    let kai = has(|name, lower| {
+        name.contains('楷')
+            || ["kaiti", "stkaiti", "ukai", "fandolkai", "fzkai", "dfkai"]
+                .iter()
+                .any(|k| lower.contains(k))
+    });
+    let fang = has(|name, lower| {
+        name.contains("仿宋")
+            || ["fangsong", "stfangsong", "fandolfang"]
+                .iter()
+                .any(|k| lower.contains(k))
+    });
+    let mark = |ok: bool| if ok { "✓" } else { "✗" };
+    format!(
+        "中文字体 {} 个，常见四体：宋体 {} / 黑体 {} / 楷体 {} / 仿宋 {}",
+        chinese.len(),
+        mark(song),
+        mark(hei),
+        mark(kai),
+        mark(fang),
+    )
+}
+
+fn font_line() -> String {
+    let started = std::time::Instant::now();
+    let db = fonts::system();
+    let font_ms = started.elapsed().as_millis();
+    let summary = summarize_chinese_fonts(
+        db.faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+    );
+    format!("系统字体：{} 个（{summary}），加载 {font_ms} ms", db.len())
 }
 
 #[cfg(target_os = "macos")]
@@ -71,11 +144,8 @@ pub fn environment(backend: &str) -> String {
     } else {
         format!("{name} {version} ({build})")
     };
-    let started = std::time::Instant::now();
-    let db = fonts::system();
-    let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
@@ -83,8 +153,7 @@ pub fn environment(backend: &str) -> String {
         thumbnails::worker_count(),
         memory::allocator_name(),
         window_backend::renderer_mode(),
-        db.len(),
-        chinese_fonts(db),
+        font_line(),
     )
 }
 
@@ -96,11 +165,8 @@ pub fn environment(backend: &str) -> String {
     } else {
         os
     };
-    let started = std::time::Instant::now();
-    let db = fonts::system();
-    let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\n内存分配：{}\n窗口后端：{backend}\n渲染模式：{}\n{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
@@ -108,8 +174,7 @@ pub fn environment(backend: &str) -> String {
         thumbnails::worker_count(),
         memory::allocator_name(),
         window_backend::renderer_mode(),
-        db.len(),
-        chinese_fonts(db),
+        font_line(),
     )
 }
 
@@ -123,11 +188,8 @@ pub fn environment(backend: &str) -> String {
         .trim_matches('"')
         .to_owned();
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| "-".into());
-    let started = std::time::Instant::now();
-    let db = fonts::system();
-    let font_ms = started.elapsed().as_millis();
     format!(
-        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\nglibc：{}\n内存分配：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\n渲染模式：{}\nzenity：{}\n系统字体：{} 个，加载 {font_ms} ms\n中文字体：{}\n",
+        "版本：{}\n档位：{}\n系统：{os}\n架构：{}，{} 核（缩略图线程 {}）\nglibc：{}\n内存分配：{}\n会话：{}，DISPLAY={}，WAYLAND={}\n窗口后端：{backend}\n渲染模式：{}\nzenity：{}\n{}\n",
         env!("CARGO_PKG_VERSION"),
         window_backend::build_profile(),
         std::env::consts::ARCH,
@@ -140,12 +202,34 @@ pub fn environment(backend: &str) -> String {
         var("WAYLAND_DISPLAY"),
         window_backend::renderer_mode(),
         run("zenity", &["--version"]),
-        db.len(),
-        chinese_fonts(db),
+        font_line(),
     )
 }
 
-/// 诊断信息同时写到这里，便于从内网带出
-pub fn file() -> std::path::PathBuf {
-    std::env::temp_dir().join("pdf-ofd-pages-report.txt")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_chinese_fonts_and_four_common_styles() {
+        let summary = summarize_chinese_fonts([
+            "Arial",
+            "Helvetica",
+            "SimSun",
+            "SimSun",
+            "PingFang SC",
+            "华文仿宋",
+        ]);
+        assert_eq!(
+            summary,
+            "中文字体 3 个，常见四体：宋体 ✓ / 黑体 ✓ / 楷体 ✗ / 仿宋 ✓"
+        );
+
+        // 仅有仿宋时不应误判为有宋体。
+        let fang_only = summarize_chinese_fonts(["仿宋_GB2312", "楷体"]);
+        assert_eq!(
+            fang_only,
+            "中文字体 2 个，常见四体：宋体 ✗ / 黑体 ✗ / 楷体 ✓ / 仿宋 ✓"
+        );
+    }
 }
