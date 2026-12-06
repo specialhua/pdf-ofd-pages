@@ -525,6 +525,13 @@ impl Browser {
                 return EventResult::Propagate;
             };
             match event {
+                WindowEvent::DroppedFile(path) => {
+                    view.dismiss_preview();
+                    if let Some(window) = view.window.upgrade() {
+                        crate::submit(&window, &view.worker, Job::Open(path.clone()));
+                    }
+                    return EventResult::PreventDefault;
+                }
                 WindowEvent::ModifiersChanged(mods) => {
                     view.modifiers.set(mods.state());
                     return EventResult::Propagate;

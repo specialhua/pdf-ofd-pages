@@ -143,6 +143,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
             <string>PDF Document</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
             <key>LSItemContentTypes</key>
             <array>
                 <string>com.adobe.pdf</string>
@@ -153,9 +155,24 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
             <string>OFD Document</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
             <key>LSItemContentTypes</key>
             <array>
                 <string>org.ofdspec.ofd</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>OFD File</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>ofd</string>
+                <string>OFD</string>
             </array>
         </dict>
     </array>

@@ -34,6 +34,11 @@ mimalloc = { version = "0.1", default-features = false }
 # Linux / UOS (glibc) 控制 arena 与 malloc_trim；macOS 沿用原生 libmalloc 并配合 malloc_zone_pressure_relief
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 监听 macOS Finder「打开方式」与拖到 Dock 图标触发的 kAEOpenDocuments 事件（复用 rfd 已引入版本）
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSString", "NSURL", "std"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # 只为打开 Slint 所用 fontique 的 feature：运行时加载 libfontconfig，交叉编译不需要目标系统的开发包
 fontique = { version = "0.12.0", default-features = false, features = ["fontconfig-dlopen"] }

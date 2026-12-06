@@ -9,6 +9,8 @@ mod document;
 mod extract;
 mod fonts;
 mod grid;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod memory;
 mod ofd_subset;
 mod pages;
@@ -200,6 +202,18 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     });
 
     connect(&window, &sender, viewport);
+    #[cfg(target_os = "macos")]
+    let _macos_open_guard = {
+        let open_sender = sender.clone();
+        let open_weak = window.as_weak();
+        macos_open::install(move |path| {
+            let open_sender = open_sender.clone();
+            let _ = open_weak.upgrade_in_event_loop(move |window| {
+                let _ = window.show();
+                submit(&window, &open_sender, Job::Open(path));
+            });
+        })
+    };
     if let Some(path) = initial {
         window.set_busy(true);
         let _ = sender.send(Job::Open(path));
