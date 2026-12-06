@@ -272,10 +272,11 @@ fn connect(window: &MainWindow, sender: &Sender<Job>, viewport: Arc<thumbnails::
             .unwrap_or_default()
             .to_string_lossy();
         let extension = format.extension();
-        let suffix = if window.get_pages_modified() {
-            "整理"
-        } else {
-            "提取"
+        // 导出所选页时把页码写进默认文件名（如「合同_第3-9,12页」），事后看文件名就知道内容。
+        let suffix = match browser.export_name_hint() {
+            Some(ranges) => format!("第{ranges}页"),
+            None if window.get_pages_modified() => "整理".to_owned(),
+            None => "提取".to_owned(),
         };
         let picked = rfd::AsyncFileDialog::new()
             .add_filter(extension.to_ascii_uppercase(), &[extension])

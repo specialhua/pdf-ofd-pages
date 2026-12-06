@@ -7,12 +7,12 @@
 use crate::{
     document::PreviewSize,
     grid::Grid,
-    pages::{ExportPage, PageList, Rotation},
+    pages::{format_ranges, ExportPage, ExportScope, PageList, Rotation},
     screen_preview::{Screen, ScreenPreviewHost},
     thumb_codec::CompressedRgb,
     thumbnails::{self, ViewportTracker},
 };
-use crate::{Job, MainWindow, Thumbnail, ThumbnailBounds};
+use crate::{Job, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
     winit::{
         event::{ElementState, WindowEvent},
@@ -113,7 +113,6 @@ impl ThumbnailCache {
         self.hot.is_empty() && self.warm.is_empty()
     }
 
-    #[cfg(feature = "desktop")]
     fn cached_edge(&self, source_index: usize) -> Option<u32> {
         self.hot
             .iter()
@@ -354,9 +353,15 @@ struct ThumbnailRequest {
     edge: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    Grid(usize),
+    Removed(usize),
+}
+
 #[derive(Clone, Copy)]
 struct Anchor {
-    slot: usize,
+    target: HoverTarget,
     source_index: usize,
     rotation: Rotation,
     x: f32,
@@ -382,28 +387,64 @@ struct State {
     is_ofd: bool,
     thumbnail_times: VecDeque<i32>,
     drag: Option<DragState>,
+    /// 「只看导出页」：网格只显示将要导出的页。
+    export_only: bool,
+    /// 网格位置 -> `pages.entries` 下标。未筛选时为恒等映射。
+    view: Vec<usize>,
 }
 
 impl State {
-    fn ratio_for_slot(&self, slot: usize) -> f32 {
-        let Some(page) = self.pages.entries.get(slot) else {
-            return std::f32::consts::SQRT_2;
+    /// 按当前页序与选择重建网格映射；映射变化时作废布局。
+    fn sync_view(&mut self) {
+        let view = if self.export_only {
+            let slots = self.pages.export_slots();
+            if slots.is_empty() {
+                self.export_only = false;
+                (0..self.pages.entries.len()).collect()
+            } else {
+                slots
+            }
+        } else {
+            (0..self.pages.entries.len()).collect()
         };
+        if view != self.view {
+            self.view = view;
+            self.grid = None;
+            self.drag = None;
+        }
+    }
+
+    fn entry_slot(&self, position: usize) -> Option<usize> {
+        self.view
+            .get(position)
+            .copied()
+            .filter(|&slot| slot < self.pages.entries.len())
+    }
+
+    fn ratio_for_source(&self, source_index: usize, rotation: Rotation) -> f32 {
         let raw = self
             .source_ratios
-            .get(page.source_index)
+            .get(source_index)
             .copied()
             .unwrap_or(std::f32::consts::SQRT_2);
-        if page.rotation.swaps_axes() && raw > 0.0 {
+        if rotation.swaps_axes() && raw > 0.0 {
             1.0 / raw
         } else {
             raw
         }
     }
 
+    fn ratio_for_slot(&self, slot: usize) -> f32 {
+        let Some(page) = self.pages.entries.get(slot) else {
+            return std::f32::consts::SQRT_2;
+        };
+        self.ratio_for_source(page.source_index, page.rotation)
+    }
+
     fn effective_ratios(&self) -> Vec<f32> {
-        (0..self.pages.entries.len())
-            .map(|slot| self.ratio_for_slot(slot))
+        self.view
+            .iter()
+            .map(|&slot| self.ratio_for_slot(slot))
             .collect()
     }
 }
@@ -414,8 +455,9 @@ pub struct Browser {
     viewport: Arc<ViewportTracker>,
     state: RefCell<State>,
     tiles: Rc<VecModel<Thumbnail>>,
+    removed: Rc<VecModel<RemovedPage>>,
     hovered: Cell<Option<Anchor>>,
-    blocked_hover: Cell<Option<(usize, bool)>>,
+    blocked_hover: Cell<Option<(HoverTarget, bool)>>,
     preview_id: Cell<i32>,
     screen_preview: ScreenPreviewHost,
     preview_screen: RefCell<Option<Screen>>,
@@ -439,12 +481,15 @@ impl Browser {
     ) -> Rc<Self> {
         let tiles = Rc::new(VecModel::default());
         window.set_thumbnails(tiles.clone().into());
+        let removed = Rc::new(VecModel::default());
+        window.set_removed_pages(removed.clone().into());
         let browser = Rc::new(Self {
             window: window.as_weak(),
             worker,
             viewport,
             state: RefCell::default(),
             tiles,
+            removed,
             hovered: Cell::default(),
             blocked_hover: Cell::default(),
             preview_id: Cell::default(),
@@ -468,6 +513,8 @@ impl Browser {
             state.source_ratios = ratios.iter().collect();
             state.grid = None;
             state.drag = None;
+            state.export_only = false;
+            state.view.clear();
             state.is_ofd = is_ofd;
             state.cache.clear();
             state.pending.retain(|(rev, _), _| *rev == revision);
@@ -475,6 +522,7 @@ impl Browser {
             drop(state);
             if let Some(window) = view.window.upgrade() {
                 window.set_thumbnail_report("".into());
+                window.set_removed_visible(false);
                 view.sync_page_meta(&window);
             }
         });
@@ -486,29 +534,58 @@ impl Browser {
         window.on_grid_moved(move || view.grid_moved());
 
         let view = Rc::clone(&browser);
-        window.on_hover_thumbnail(move |slot, inside, x, y, paper| {
-            let slot = slot as usize;
+        window.on_hover_thumbnail(move |position, inside, x, y, paper| {
             let page_info = {
                 let state = view.state.borrow();
                 if state.drag.is_some() {
                     return;
                 }
-                state
-                    .pages
-                    .entries
-                    .get(slot)
-                    .map(|p| (p.source_index, p.rotation))
+                state.entry_slot(position as usize).map(|slot| {
+                    let page = state.pages.entries[slot];
+                    (slot, page.source_index, page.rotation)
+                })
             };
-            let Some((source_index, rotation)) = page_info else {
+            let Some((slot, source_index, rotation)) = page_info else {
                 if !inside {
                     view.cancel_preview();
                 }
                 return;
             };
             let anchor = Anchor {
-                slot,
+                target: HoverTarget::Grid(slot),
                 source_index,
                 rotation,
+                x,
+                y,
+                paper: [paper.left, paper.top, paper.right, paper.bottom],
+            };
+            view.hover(anchor, inside);
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_hover_removed(move |source_page, inside, x, y, paper| {
+            let source_index = if source_page > 0 {
+                (source_page - 1) as usize
+            } else {
+                if !inside {
+                    view.cancel_preview();
+                }
+                return;
+            };
+            let valid = {
+                let state = view.state.borrow();
+                state.drag.is_none() && source_index < state.source_ratios.len()
+            };
+            if !valid {
+                if !inside {
+                    view.cancel_preview();
+                }
+                return;
+            }
+            let anchor = Anchor {
+                target: HoverTarget::Removed(source_index),
+                source_index,
+                rotation: Rotation::Deg0,
                 x,
                 y,
                 paper: [paper.left, paper.top, paper.right, paper.bottom],
@@ -546,6 +623,12 @@ impl Browser {
                         if view.hovered.get().is_some() {
                             view.dismiss_preview();
                             return EventResult::PreventDefault;
+                        }
+                        if let Some(window) = view.window.upgrade() {
+                            if window.get_removed_visible() {
+                                window.set_removed_visible(false);
+                                return EventResult::PreventDefault;
+                            }
                         }
                     }
                     let mods = view.modifiers.get();
@@ -669,32 +752,43 @@ impl Browser {
                     None
                 }
             };
-            if let (Some(window), Some((count, median, edge))) = (view.window.upgrade(), stats) {
-                window.set_thumbnail_report(
-                    format!(
-                        "最近 {count} 张缩略图，单页耗时中位数 {median} ms，最近请求长边 {edge} px"
-                    )
-                    .into(),
-                );
+            if let Some(window) = view.window.upgrade() {
+                if let Some((count, median, edge)) = stats {
+                    window.set_thumbnail_report(
+                        format!(
+                            "最近 {count} 张缩略图，单页耗时中位数 {median} ms，最近请求长边 {edge} px"
+                        )
+                        .into(),
+                    );
+                }
+                if window.get_removed_visible() {
+                    view.fill_removed();
+                }
             }
             view.refresh();
         });
 
         let view = Rc::clone(&browser);
-        window.on_toggle_page(move |slot| {
+        window.on_toggle_page(move |position| {
             let shift = view.modifiers.get().shift_key();
-            view.state.borrow_mut().pages.toggle_at(slot as usize, shift);
+            {
+                let mut state = view.state.borrow_mut();
+                if let Some(slot) = state.entry_slot(position as usize) {
+                    state.pages.toggle_at(slot, shift);
+                }
+            }
             view.selection_changed();
         });
 
         let view = Rc::clone(&browser);
-        window.on_rotate_page(move |slot, clockwise| {
+        window.on_rotate_page(move |position, clockwise| {
             view.cancel_preview();
-            let changed = view
-                .state
-                .borrow_mut()
-                .pages
-                .rotate_at(slot as usize, clockwise);
+            let changed = {
+                let mut state = view.state.borrow_mut();
+                state
+                    .entry_slot(position as usize)
+                    .is_some_and(|slot| state.pages.rotate_at(slot, clockwise))
+            };
             if changed {
                 view.layout_mutated(if clockwise {
                     "已顺时针旋转 90°"
@@ -715,11 +809,20 @@ impl Browser {
         });
 
         let view = Rc::clone(&browser);
-        window.on_remove_page(move |slot| {
+        window.on_remove_page(move |position| {
             view.cancel_preview();
-            let slot = slot as usize;
-            if view.state.borrow_mut().pages.remove_at(slot) {
-                view.layout_mutated(&format!("已移除第 {} 页（可点撤销恢复）", slot + 1));
+            let removed = {
+                let mut state = view.state.borrow_mut();
+                state.entry_slot(position as usize).and_then(|slot| {
+                    let source = state.pages.entries[slot].source_index;
+                    state.pages.remove_at(slot).then_some(source)
+                })
+            };
+            if let Some(source) = removed {
+                view.layout_mutated(&format!(
+                    "已移除原第 {} 页（可撤销，或点顶部「已移除」单独恢复）",
+                    source + 1
+                ));
             }
         });
 
@@ -728,7 +831,9 @@ impl Browser {
             view.cancel_preview();
             let count = view.state.borrow_mut().pages.remove_selected();
             if count > 0 {
-                view.layout_mutated(&format!("已移除 {count} 页（可点「撤销」恢复）"));
+                view.layout_mutated(&format!(
+                    "已移除 {count} 页（可撤销，或点顶部「已移除」单独恢复）"
+                ));
             }
         });
 
@@ -751,7 +856,7 @@ impl Browser {
             view.cancel_preview();
             let mut state = view.state.borrow_mut();
             let slot = slot as usize;
-            if slot < state.pages.entries.len() {
+            if slot < state.view.len() {
                 state.drag = Some(DragState {
                     from: slot,
                     target: None,
@@ -771,7 +876,7 @@ impl Browser {
             let col_width = window.get_grid_column_width();
             let changed = {
                 let mut state = view.state.borrow_mut();
-                let count = state.pages.entries.len();
+                let count = state.view.len();
                 let hit = state
                     .grid
                     .as_ref()
@@ -807,9 +912,16 @@ impl Browser {
                     target: Some((target, after)),
                 }) = drag
                 {
-                    let count = state.pages.entries.len();
+                    // 拖拽在网格位置上进行，落点映射回完整页序；筛选视图下同样成立。
+                    let count = state.view.len();
                     let dest = drop_destination(from, target, after, count);
-                    state.pages.move_page(from, dest).then_some((from, dest))
+                    match (state.entry_slot(from), state.entry_slot(dest)) {
+                        (Some(entry_from), Some(entry_dest)) => state
+                            .pages
+                            .move_page(entry_from, entry_dest)
+                            .then_some((from, dest)),
+                        _ => None,
+                    }
                 } else {
                     None
                 }
@@ -827,10 +939,20 @@ impl Browser {
 
         let view = Rc::clone(&browser);
         window.on_select_all(move |selected| {
-            view.state.borrow_mut().pages.select_all(selected);
-            if !selected {
-                if let Some(window) = view.window.upgrade() {
+            let changed = view.state.borrow_mut().pages.select_all(selected);
+            if let Some(window) = view.window.upgrade() {
+                if !selected {
                     window.set_page_ranges("".into());
+                }
+                if changed {
+                    window.set_status(
+                        if selected {
+                            "已全选"
+                        } else {
+                            "已清空选择（可撤销）"
+                        }
+                        .into(),
+                    );
                 }
             }
             view.selection_changed();
@@ -838,8 +960,60 @@ impl Browser {
 
         let view = Rc::clone(&browser);
         window.on_invert_selection(move || {
-            view.state.borrow_mut().pages.invert_selection();
+            if view.state.borrow_mut().pages.invert_selection() {
+                if let Some(window) = view.window.upgrade() {
+                    window.set_status("已反选（可撤销）".into());
+                }
+            }
             view.selection_changed();
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_set_export_only(move |enabled| {
+            view.cancel_preview();
+            {
+                let mut state = view.state.borrow_mut();
+                state.export_only = enabled && !state.pages.export_slots().is_empty();
+            }
+            if let Some(window) = view.window.upgrade() {
+                window.invoke_reset_thumbnail_scroll();
+            }
+            view.layout_mutated(if enabled {
+                "只显示将要导出的页，页号即导出后的页序"
+            } else {
+                "已显示全部页面"
+            });
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_open_removed(move || {
+            view.cancel_preview();
+            if let Some(window) = view.window.upgrade() {
+                view.fill_removed();
+                let open = view.removed.row_count() > 0;
+                window.set_removed_visible(open);
+                if open {
+                    view.refresh();
+                }
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_restore_page(move |source_page| {
+            view.cancel_preview();
+            let source = (source_page.max(1) - 1) as usize;
+            if view.state.borrow_mut().pages.restore(source) {
+                view.layout_mutated(&format!("已恢复原第 {source_page} 页"));
+            }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_restore_all(move || {
+            view.cancel_preview();
+            let count = view.state.borrow_mut().pages.restore_all();
+            if count > 0 {
+                view.layout_mutated(&format!("已恢复全部 {count} 个已移除页"));
+            }
         });
 
         let view = Rc::clone(&browser);
@@ -880,12 +1054,67 @@ impl Browser {
     }
 
     fn sync_page_meta(&self, window: &MainWindow) {
+        let removed_visible = {
+            let mut state = self.state.borrow_mut();
+            state.sync_view();
+            window.set_page_count(state.pages.entries.len() as i32);
+            window.set_selected_count(state.pages.selected_count() as i32);
+            window.set_can_undo(state.pages.can_undo());
+            window.set_can_redo(state.pages.can_redo());
+            window.set_pages_modified(state.pages.is_modified());
+
+            let exported = state.pages.export_pages();
+            window.set_export_count(exported.len() as i32);
+            window.set_export_only(state.export_only);
+            window.set_export_summary(export_summary(state.pages.export_scope(), &exported).into());
+            window.get_removed_visible()
+        };
+        if removed_visible {
+            self.fill_removed();
+            if self.removed.row_count() == 0 {
+                window.set_removed_visible(false);
+            }
+        }
+    }
+
+    /// 已移除页列表；缩略图尽力取自缓存，不在缓存时只显示页码。
+    fn fill_removed(&self) {
+        let rows: Vec<RemovedPage> = {
+            let mut state = self.state.borrow_mut();
+            state
+                .pages
+                .removed_sources()
+                .into_iter()
+                .map(|source| {
+                    let image = state
+                        .cache
+                        .get_for_display(source, Rotation::Deg0)
+                        .and_then(|(_, image)| image);
+                    RemovedPage {
+                        source_page: (source + 1) as i32,
+                        ready: image.is_some(),
+                        image: image.unwrap_or_default(),
+                    }
+                })
+                .collect()
+        };
+        self.removed.set_vec(rows);
+    }
+
+    /// 仅在导出所选页且区间较短时，给出可写进文件名的页码，例如 `3-9,12`。
+    pub fn export_name_hint(&self) -> Option<String> {
         let state = self.state.borrow();
-        window.set_page_count(state.pages.entries.len() as i32);
-        window.set_selected_count(state.pages.selected_count() as i32);
-        window.set_can_undo(state.pages.can_undo());
-        window.set_can_redo(state.pages.can_redo());
-        window.set_pages_modified(state.pages.is_modified());
+        if state.pages.export_scope() != ExportScope::Selected {
+            return None;
+        }
+        let numbers: Vec<u32> = state
+            .pages
+            .export_pages()
+            .iter()
+            .map(|page| page.source_page)
+            .collect();
+        let ranges = format_ranges(&numbers, ",", "-");
+        (ranges.chars().count() <= 40).then_some(ranges)
     }
 
     fn grid_moved(self: &Rc<Self>) {
@@ -904,11 +1133,11 @@ impl Browser {
     }
 
     fn hover(self: &Rc<Self>, anchor: Anchor, inside: bool) {
-        if let Some((slot, reentered)) = self.blocked_hover.get() {
-            if anchor.slot == slot {
+        if let Some((target, reentered)) = self.blocked_hover.get() {
+            if anchor.target == target {
                 // 关闭独立预览时，系统会把静止的鼠标重新送入主窗。
                 if inside {
-                    self.blocked_hover.set(Some((slot, true)));
+                    self.blocked_hover.set(Some((target, true)));
                 } else if reentered {
                     self.blocked_hover.set(None);
                 }
@@ -921,7 +1150,7 @@ impl Browser {
         let same_page = self
             .hovered
             .get()
-            .is_some_and(|old| old.slot == anchor.slot && old.rotation == anchor.rotation);
+            .is_some_and(|old| old.target == anchor.target && old.rotation == anchor.rotation);
         if !inside {
             if same_page {
                 self.cancel_preview();
@@ -966,7 +1195,7 @@ impl Browser {
                 .start(TimerMode::SingleShot, Duration::ZERO, move || {
                     if let Some(view) = view.upgrade() {
                         if let Some(anchor) = view.hovered.get() {
-                            view.blocked_hover.set(Some((anchor.slot, false)));
+                            view.blocked_hover.set(Some((anchor.target, false)));
                         }
                         view.cancel_preview();
                     }
@@ -1015,10 +1244,20 @@ impl Browser {
         }
         let (ratio, thumbnail) = {
             let mut state = self.state.borrow_mut();
-            if anchor.slot >= state.pages.entries.len() {
-                return;
-            }
-            let ratio = state.ratio_for_slot(anchor.slot);
+            let ratio = match anchor.target {
+                HoverTarget::Grid(slot) => {
+                    if slot >= state.pages.entries.len() {
+                        return;
+                    }
+                    state.ratio_for_slot(slot)
+                }
+                HoverTarget::Removed(source) => {
+                    if !window.get_removed_visible() || source >= state.source_ratios.len() {
+                        return;
+                    }
+                    state.ratio_for_source(source, anchor.rotation)
+                }
+            };
             let thumbnail = state
                 .cache
                 .get_for_display(anchor.source_index, anchor.rotation)
@@ -1169,7 +1408,8 @@ impl Browser {
         };
         let (thumbnails, content_height, scroll_target) = {
             let mut state = self.state.borrow_mut();
-            let total = state.pages.entries.len();
+            state.sync_view();
+            let total = state.view.len();
             let columns = window.get_grid_columns().max(1) as usize;
             let paper_width = window.get_paper_width().max(1.0);
             let scroll = window.get_grid_scroll_top();
@@ -1197,19 +1437,23 @@ impl Browser {
                 window.get_grid_view_height(),
                 total,
             );
-            let visible_sources: HashSet<usize> = visible
+            let mut visible_sources: HashSet<usize> = visible
                 .clone()
-                .map(|slot| state.pages.entries[slot].source_index)
+                .map(|position| state.pages.entries[state.view[position]].source_index)
                 .collect();
             let mut missing = Vec::new();
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
             let visible_range = visible.clone();
             let drag = state.drag;
+            let reordered = state.pages.reordered_flags();
+            let show_all_sources =
+                state.export_only && state.pages.export_scope() == ExportScope::Selected;
             let mut thumbnails = Vec::with_capacity(visible.len());
             for slot in visible {
-                let page = state.pages.entries[slot];
-                let ratio = state.ratio_for_slot(slot);
+                let entry = state.view[slot];
+                let page = state.pages.entries[entry];
+                let ratio = state.ratio_for_slot(entry);
                 let grid = state.grid.as_ref().unwrap();
                 let top = grid.top(slot);
                 let row_paper_height = grid.row_paper_height(slot);
@@ -1230,9 +1474,15 @@ impl Browser {
                         (true, img.is_none(), img.unwrap_or_default())
                     }
                 };
+                let show_source = if show_all_sources {
+                    page.source_index != slot
+                } else {
+                    reordered.get(entry).copied().unwrap_or(false)
+                };
                 thumbnails.push(Thumbnail {
                     index: slot as i32,
                     source_page: (page.source_index + 1) as i32,
+                    show_source,
                     rotation: page.rotation.degrees(),
                     top,
                     paper_height,
@@ -1245,6 +1495,15 @@ impl Browser {
                     drop_before: drag.is_some_and(|d| d.target == Some((slot, false))),
                     drop_after: drag.is_some_and(|d| d.target == Some((slot, true))),
                 });
+            }
+            // 已移除面板打开时，也尽力补齐列表中尚未缓存的小图（限制数量避免一次排太多任务）。
+            if window.get_removed_visible() {
+                for source in state.pages.removed_sources().into_iter().take(24) {
+                    visible_sources.insert(source);
+                    if state.cache.cached_edge(source).is_none() {
+                        missing.push((source, 192));
+                    }
+                }
             }
             // 在完成本次可见页回升后再淘汰 L1（并降级至 L2 压缩缓存），确保可见页不被误逐。
             state.cache.evict(&visible_sources, visible_range.len());
@@ -1262,10 +1521,11 @@ impl Browser {
                 let next_end = (visible_range.end + columns).min(total);
                 let prev_start = visible_range.start.saturating_sub(columns);
                 for slot in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
-                    let page = state.pages.entries[slot];
+                    let entry = state.view[slot];
+                    let page = state.pages.entries[entry];
                     wanted_sources.insert(page.source_index);
                     if missing.is_empty() && upgrades.is_empty() {
-                        let ratio = state.ratio_for_slot(slot);
+                        let ratio = state.ratio_for_slot(entry);
                         let paper_height = Grid::paper_height(paper_width, ratio);
                         let edge = thumbnail_edge(paper_width, paper_height, scale);
                         let cached_edge = state.cache.cached_edge(page.source_index);
@@ -1350,6 +1610,32 @@ impl Browser {
             } else if self.tiles.row_data(row).as_ref() != Some(&tile) {
                 self.tiles.set_row_data(row, tile);
             }
+        }
+    }
+}
+
+/// 底栏导出摘要：让用户在点击导出前就知道会得到哪些页。
+fn export_summary(scope: ExportScope, pages: &[ExportPage]) -> String {
+    const MAX_LIST_CHARS: usize = 36;
+    let rotated = pages
+        .iter()
+        .filter(|page| page.rotation != Rotation::Deg0)
+        .count();
+    let rotated = if rotated > 0 {
+        format!("，含 {rotated} 页旋转")
+    } else {
+        String::new()
+    };
+    match scope {
+        ExportScope::Nothing => "勾选页面，或旋转/移除/调序后即可导出".into(),
+        ExportScope::Remaining => format!("将导出整理后的全部 {} 页{rotated}", pages.len()),
+        ExportScope::Selected => {
+            let numbers: Vec<u32> = pages.iter().map(|page| page.source_page).collect();
+            let mut list = format_ranges(&numbers, "、", "–");
+            if list.chars().count() > MAX_LIST_CHARS {
+                list = list.chars().take(MAX_LIST_CHARS).collect::<String>() + "…";
+            }
+            format!("将导出所选 {} 页（原页 {list}）{rotated}", pages.len())
         }
     }
 }
@@ -1765,5 +2051,117 @@ mod tests {
         window.invoke_undo();
         assert_eq!(window.get_page_count(), 3);
         assert_eq!(window.get_thumbnails().row_data(1).unwrap().source_page, 2);
+    }
+
+    #[test]
+    fn export_only_view_maps_actions_and_removed_pages_can_be_restored() {
+        let (window, _clock) = test_window();
+        let (sender, _requests) = channel();
+        let browser = Browser::connect(&window, sender);
+        update_timers_and_animations();
+        window.invoke_document_opened(1, [1.5; 5].into(), false);
+        window.set_source_page_count(5);
+        browser.refresh();
+        assert_eq!(window.get_export_count(), 0);
+
+        // 勾选原第 2、4 页后只看导出页：网格只剩两张，按导出顺序排列。
+        window.invoke_toggle_page(1);
+        window.invoke_toggle_page(3);
+        assert_eq!(window.get_export_count(), 2);
+        assert!(window.get_export_summary().contains("2、4"));
+        window.invoke_set_export_only(true);
+        assert!(window.get_export_only());
+        let tiles = window.get_thumbnails();
+        assert_eq!(tiles.row_count(), 2);
+        assert_eq!(tiles.row_data(1).unwrap().source_page, 4);
+
+        // 在筛选视图里旋转第 2 张，作用到原第 4 页。
+        window.invoke_rotate_page(1, true);
+        assert_eq!(window.get_thumbnails().row_data(1).unwrap().rotation, 90);
+        assert!(window.get_export_summary().contains("1 页旋转"));
+
+        // 取消全部勾选后无可导出的所选页，筛选回落为整理后的全部页。
+        window.invoke_select_all(false);
+        assert_eq!(window.get_export_count(), 5);
+        assert_eq!(window.get_thumbnails().row_count(), 5);
+        window.invoke_undo();
+        assert_eq!(window.get_selected_count(), 2);
+
+        // 移除后可从列表单独恢复，不影响旋转。
+        window.invoke_set_export_only(false);
+        window.invoke_remove_page(0);
+        window.invoke_open_removed();
+        assert!(window.get_removed_visible());
+        assert_eq!(window.get_removed_pages().row_data(0).unwrap().source_page, 1);
+        window.invoke_restore_page(1);
+        assert_eq!(window.get_page_count(), 5);
+        assert!(!window.get_removed_visible());
+        assert_eq!(window.get_thumbnails().row_data(0).unwrap().source_page, 1);
+        assert_eq!(window.get_thumbnails().row_data(3).unwrap().rotation, 90);
+    }
+
+    #[test]
+    fn removed_pages_hover_preview_and_show_source_flags() {
+        let (window, clock) = test_window();
+        let (sender, requests) = channel();
+        let browser = Browser::connect(&window, sender);
+        update_timers_and_animations();
+        window.invoke_document_opened(1, [1.5; 4].into(), false);
+        window.set_source_page_count(4);
+        browser.refresh();
+
+        // 排空初始缩略图请求。
+        while requests.try_recv().is_ok() {}
+
+        // 移除第 1 页后，后续页不应标记为已调序（show_source 均为 false）。
+        window.invoke_remove_page(0);
+        let tiles = window.get_thumbnails();
+        assert_eq!(tiles.row_count(), 3);
+        for row in 0..3 {
+            assert!(!tiles.row_data(row).unwrap().show_source);
+        }
+
+        // 打开已移除列表并悬停在原第 1 页的小图上，应复用大图预览链路。
+        window.invoke_open_removed();
+        update_timers_and_animations();
+        assert!(window.get_removed_visible());
+        while requests.try_recv().is_ok() {}
+        window.invoke_hover_removed(
+            1,
+            true,
+            820.0,
+            120.0,
+            ThumbnailBounds {
+                left: 788.0,
+                top: 90.0,
+                right: 1088.0,
+                bottom: 174.0,
+            },
+        );
+        clock.set(clock.get() + HOVER_DELAY + Duration::from_millis(10));
+        update_timers_and_animations();
+
+        let hover_id = match requests.try_recv() {
+            Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0)) => hover_id,
+            _ => panic!("expected preview job for removed source page 0"),
+        };
+        let image = Image::from_rgb8(slint::SharedPixelBuffer::new(400, 600));
+        window.invoke_preview_ready(1, 0, hover_id, image, "".into());
+        assert!(window.get_preview_visible());
+
+        // 离开悬停后隐藏预览。
+        window.invoke_hover_removed(
+            1,
+            false,
+            820.0,
+            120.0,
+            ThumbnailBounds {
+                left: 788.0,
+                top: 90.0,
+                right: 1088.0,
+                bottom: 174.0,
+            },
+        );
+        assert!(!window.get_preview_visible());
     }
 }

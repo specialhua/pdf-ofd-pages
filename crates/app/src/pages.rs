@@ -143,23 +143,41 @@ impl PageList {
         self.last_clicked = Some(slot);
     }
 
-    pub fn select_all(&mut self, selected: bool) {
-        for page in &mut self.entries {
-            page.selected = selected;
+    /// 批量改选会进入撤销历史，避免误点「清空」「反选」丢掉长文档里辛苦勾好的选择；
+    /// 单页勾选不入栈，免得几十次点击挤占撤销历史。
+    pub fn select_all(&mut self, selected: bool) -> bool {
+        let changed = self.entries.iter().any(|page| page.selected != selected);
+        if changed {
+            self.push_undo();
+            for page in &mut self.entries {
+                page.selected = selected;
+            }
         }
         if !selected {
             self.last_clicked = None;
         }
+        changed
     }
 
-    pub fn invert_selection(&mut self) {
+    pub fn invert_selection(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.push_undo();
         for page in &mut self.entries {
             page.selected = !page.selected;
         }
+        true
     }
 
     pub fn add_range(&mut self, text: &str) -> Result<usize, String> {
         let numbers = extract::parse_pages(text, self.entries.len())?;
+        if numbers
+            .iter()
+            .any(|&number| !self.entries[number as usize - 1].selected)
+        {
+            self.push_undo();
+        }
         let mut added = 0;
         for number in numbers {
             let page = &mut self.entries[number as usize - 1];
@@ -265,31 +283,151 @@ impl PageList {
         true
     }
 
-    pub fn export_pages(&self) -> Vec<ExportPage> {
-        let selected: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|page| page.selected)
-            .map(|page| ExportPage {
-                source_page: (page.source_index + 1) as u32,
-                rotation: page.rotation,
-            })
-            .collect();
-        if !selected.is_empty() {
-            return selected;
+    /// 返回与 `entries` 等长的标记：哪些页脱离了剩余页的自然升序（即被调序）。
+    /// 单纯移除页面不会让后续页都变成「已调序」。
+    pub fn reordered_flags(&self) -> Vec<bool> {
+        let n = self.entries.len();
+        if n <= 1 {
+            return vec![false; n];
         }
-        if self.is_modified() {
-            return self
-                .entries
-                .iter()
-                .map(|page| ExportPage {
+        let mut tails: Vec<usize> = Vec::with_capacity(n);
+        let mut prev = vec![usize::MAX; n];
+        for (i, page) in self.entries.iter().enumerate() {
+            let key = page.source_index;
+            let pos = tails.partition_point(|&idx| self.entries[idx].source_index < key);
+            if pos > 0 {
+                prev[i] = tails[pos - 1];
+            }
+            if pos == tails.len() {
+                tails.push(i);
+            } else {
+                tails[pos] = i;
+            }
+        }
+        let mut reordered = vec![true; n];
+        let mut cur = *tails.last().unwrap();
+        while cur != usize::MAX {
+            reordered[cur] = false;
+            cur = prev[cur];
+        }
+        reordered
+    }
+
+    /// 导出范围：有勾选导出所选页；无勾选但整理过导出全部剩余页；否则无可导出内容。
+    pub fn export_scope(&self) -> ExportScope {
+        if self.entries.iter().any(|page| page.selected) {
+            ExportScope::Selected
+        } else if self.is_modified() {
+            ExportScope::Remaining
+        } else {
+            ExportScope::Nothing
+        }
+    }
+
+    /// 将要导出的页在当前页序中的位置。
+    pub fn export_slots(&self) -> Vec<usize> {
+        match self.export_scope() {
+            ExportScope::Selected => (0..self.entries.len())
+                .filter(|&slot| self.entries[slot].selected)
+                .collect(),
+            ExportScope::Remaining => (0..self.entries.len()).collect(),
+            ExportScope::Nothing => Vec::new(),
+        }
+    }
+
+    pub fn export_pages(&self) -> Vec<ExportPage> {
+        self.export_slots()
+            .into_iter()
+            .map(|slot| {
+                let page = self.entries[slot];
+                ExportPage {
                     source_page: (page.source_index + 1) as u32,
                     rotation: page.rotation,
-                })
-                .collect();
-        }
-        Vec::new()
+                }
+            })
+            .collect()
     }
+
+    /// 已移除页的原始序号（升序）。
+    pub fn removed_sources(&self) -> Vec<usize> {
+        let mut present = vec![false; self.source_count];
+        for page in &self.entries {
+            if let Some(flag) = present.get_mut(page.source_index) {
+                *flag = true;
+            }
+        }
+        (0..self.source_count).filter(|&s| !present[s]).collect()
+    }
+
+    /// 恢复单个已移除页，作为一次新操作入栈，不影响之后做过的其它整理。
+    pub fn restore(&mut self, source_index: usize) -> bool {
+        if source_index >= self.source_count
+            || self.entries.iter().any(|page| page.source_index == source_index)
+        {
+            return false;
+        }
+        self.push_undo();
+        self.insert_restored(source_index);
+        true
+    }
+
+    pub fn restore_all(&mut self) -> usize {
+        let removed = self.removed_sources();
+        if removed.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for &source_index in &removed {
+            self.insert_restored(source_index);
+        }
+        removed.len()
+    }
+
+    /// 插到原序号比它小的最大那页之后；若没有，则放在最前面。
+    fn insert_restored(&mut self, source_index: usize) {
+        let position = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.source_index < source_index)
+            .max_by_key(|(_, page)| page.source_index)
+            .map_or(0, |(slot, _)| slot + 1);
+        self.entries.insert(
+            position,
+            Page {
+                source_index,
+                selected: false,
+                rotation: Rotation::Deg0,
+            },
+        );
+        self.last_clicked = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportScope {
+    Nothing,
+    Selected,
+    Remaining,
+}
+
+/// 把页码压缩成区间，例如 [3,5,6,7,12] -> "3、5–7、12"。只合并按当前顺序连续递增的页。
+pub fn format_ranges(pages: &[u32], separator: &str, dash: &str) -> String {
+    let mut parts = Vec::new();
+    let mut iter = pages.iter().copied().peekable();
+    while let Some(start) = iter.next() {
+        let mut end = start;
+        while iter.peek() == Some(&(end + 1)) {
+            end += 1;
+            iter.next();
+        }
+        parts.push(if end == start {
+            start.to_string()
+        } else {
+            format!("{start}{dash}{end}")
+        });
+    }
+    parts.join(separator)
 }
 
 #[cfg(test)]
@@ -374,5 +512,73 @@ mod tests {
         assert_eq!(pages.entries.len(), 4);
         assert!(pages.undo());
         assert_eq!(pages.entries.len(), 2);
+    }
+
+    #[test]
+    fn batch_selection_is_undoable() {
+        let mut pages = PageList::new(4);
+        pages.toggle_at(1, false);
+        pages.toggle_at(3, false);
+        assert!(pages.select_all(false));
+        assert_eq!(pages.selected_count(), 0);
+        assert!(pages.undo());
+        assert_eq!(pages.selected_count(), 2);
+        assert!(pages.invert_selection());
+        assert!(pages.entries[0].selected && !pages.entries[1].selected);
+        assert!(pages.undo());
+        assert!(pages.entries[1].selected);
+        // 无变化的批量操作不产生历史。
+        assert!(!PageList::new(2).select_all(false));
+    }
+
+    #[test]
+    fn restore_single_removed_page_keeps_later_edits() {
+        let mut pages = PageList::new(5);
+        assert!(pages.remove_at(1)); // 移除原第 2 页
+        assert!(pages.move_page(3, 0)); // 原第 5 页移到最前
+        assert!(pages.rotate_at(0, true));
+        assert_eq!(pages.removed_sources(), vec![1]);
+        assert!(pages.restore(1));
+        let order: Vec<usize> = pages.entries.iter().map(|p| p.source_index).collect();
+        assert_eq!(order, vec![4, 0, 1, 2, 3]);
+        assert_eq!(pages.entries[0].rotation, Rotation::Deg90);
+        assert!(pages.removed_sources().is_empty());
+        assert!(!pages.restore(1));
+        assert!(pages.undo());
+        assert_eq!(pages.removed_sources(), vec![1]);
+
+        assert!(pages.remove_at(0));
+        assert_eq!(pages.restore_all(), 2);
+        let order: Vec<usize> = pages.entries.iter().map(|p| p.source_index).collect();
+        assert_eq!(order, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn export_scope_and_range_formatting() {
+        let mut pages = PageList::new(4);
+        assert_eq!(pages.export_scope(), ExportScope::Nothing);
+        pages.toggle_at(2, false);
+        assert_eq!(pages.export_scope(), ExportScope::Selected);
+        assert_eq!(pages.export_slots(), vec![2]);
+        pages.select_all(false);
+        pages.remove_at(0);
+        assert_eq!(pages.export_scope(), ExportScope::Remaining);
+        assert_eq!(format_ranges(&[3, 5, 6, 7, 12, 2], "、", "–"), "3、5–7、12、2");
+        assert_eq!(format_ranges(&[], ",", "-"), "");
+    }
+
+    #[test]
+    fn removing_pages_does_not_mark_following_pages_as_reordered() {
+        let mut pages = PageList::new(6);
+        assert_eq!(pages.reordered_flags(), vec![false; 6]);
+
+        // 删除原第 1 页和原第 4 页后，剩余页仍保持自然升序，不应标为已调序。
+        assert!(pages.remove_at(0));
+        assert!(pages.remove_at(2));
+        assert_eq!(pages.reordered_flags(), vec![false; 4]);
+
+        // 把最后一页拖到最前，只有它本身标为已调序。
+        assert!(pages.move_page(3, 0));
+        assert_eq!(pages.reordered_flags(), vec![true, false, false, false]);
     }
 }
