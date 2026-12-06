@@ -31,22 +31,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "desktop")]
-const L1_CACHE_PAGES: usize = 48;
-#[cfg(not(feature = "desktop"))]
 const L1_CACHE_PAGES: usize = 32;
+#[cfg(not(feature = "desktop"))]
+const L1_CACHE_PAGES: usize = 24;
 /// L1 热区总预算（`desktop` 按 CPU RGB8 + GPU RGBA8 ≈ 7 B/px 估算；`compat` 纯软渲按 3 B/px 估算）。
 #[cfg(feature = "desktop")]
-const L1_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const L1_CACHE_BYTES: usize = 48 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
-const L1_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const L1_CACHE_BYTES: usize = 24 * 1024 * 1024;
 #[cfg(feature = "desktop")]
-const L2_CACHE_PAGES: usize = 320;
+const L2_CACHE_PAGES: usize = 240;
 #[cfg(not(feature = "desktop"))]
 const L2_CACHE_PAGES: usize = 128;
 #[cfg(feature = "desktop")]
-const L2_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const L2_CACHE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
-const L2_CACHE_BYTES: usize = 12 * 1024 * 1024;
+const L2_CACHE_BYTES: usize = 10 * 1024 * 1024;
 #[cfg(feature = "desktop")]
 const SCROLL_IDLE: Duration = Duration::from_millis(70);
 #[cfg(not(feature = "desktop"))]

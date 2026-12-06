@@ -5,6 +5,8 @@ use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -36,17 +38,30 @@ pub enum Document {
 }
 
 impl Document {
-    /// 按文件内容判断格式，不看扩展名
+    /// 按文件内容判断格式，不看扩展名；PDF 优先以只读 `memmap2` 映射打开，避免整文件常驻堆内存。
     pub fn open(path: &Path) -> Result<Self, String> {
-        let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
-        if data.starts_with(b"PK") {
+        let mut file = File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
+        let mut header = [0u8; 4];
+        let read_len = file
+            .read(&mut header)
+            .map_err(|e| format!("无法读取文件：{e}"))?;
+        if read_len >= 2 && &header[..2] == b"PK" {
+            drop(file);
+            let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
             let doc =
                 ofdrw::OfdDocument::from_bytes(&data).map_err(|e| format!("无法打开 OFD：{e}"))?;
             let pages = doc.pages().map_err(|e| format!("无法读取 OFD 页面：{e}"))?;
             Ok(Self::Ofd(Arc::new(doc), pages))
         } else {
-            Pdf::new(data)
-                .map(|pdf| Self::Pdf(Arc::new(pdf)))
+            // SAFETY: 映射对象仅作只读访问；空文件或不支持 mmap 的文件系统自动回退为整文件读取。
+            let pdf = if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                Pdf::new(Arc::new(mmap))
+            } else {
+                drop(file);
+                let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+                Pdf::new(data)
+            };
+            pdf.map(|pdf| Self::Pdf(Arc::new(pdf)))
                 .map_err(|e| format!("无法打开 PDF：{e:?}"))
         }
     }

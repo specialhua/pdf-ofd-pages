@@ -14,8 +14,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const RENDER_CACHE_RESET_INTERVAL: usize = 48;
-const IDLE_CACHE_TTL: Duration = Duration::from_secs(5);
+const RENDER_CACHE_RESET_INTERVAL: usize = 16;
+const IDLE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 pub fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();

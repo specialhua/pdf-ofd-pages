@@ -1,4 +1,4 @@
-use crate::{document::PreviewSize, ScreenPreview};
+use crate::{document::PreviewSize, memory, ScreenPreview};
 use slint::winit_030::{
     winit::{
         event::{ElementState, WindowEvent},
@@ -13,6 +13,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const COVERAGE: f64 = 0.96;
+/// 独立预览窗隐藏后若连续 3 秒未再悬停，则销毁窗口以释放第二份窗口缓冲 / GL 上下文。
+const IDLE_WINDOW_TTL: Duration = Duration::from_secs(3);
 
 pub struct Screen {
     monitor: MonitorHandle,
@@ -86,10 +88,10 @@ impl Screen {
 
 type DismissCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
-/// 复用单一独立预览窗口实例，避免每次悬停都新建/销毁 OpenGL 上下文导致驱动显存滞留与卡顿。
+/// 短期复用独立预览窗口实例，隐藏后若超过 3 秒无再次悬停则自动销毁以释放第二份窗口缓冲。
 #[derive(Default)]
 pub struct ScreenPreviewHost {
-    window: RefCell<Option<ScreenPreview>>,
+    window: Rc<RefCell<Option<ScreenPreview>>>,
     dismiss: DismissCallback,
     focused: Rc<Cell<bool>>,
     visible: Rc<Cell<bool>>,
@@ -208,6 +210,18 @@ impl ScreenPreviewHost {
                 if generation.get() == gen {
                     if let Some(preview) = weak.upgrade() {
                         let _ = preview.hide();
+                    }
+                }
+            });
+            let generation = Rc::clone(&self.generation);
+            let window_slot = Rc::clone(&self.window);
+            Timer::single_shot(IDLE_WINDOW_TTL, move || {
+                if generation.get() == gen {
+                    if let Some(preview) = window_slot.borrow_mut().take() {
+                        preview.set_page_image(Image::default());
+                        let _ = preview.hide();
+                        drop(preview);
+                        memory::trim();
                     }
                 }
             });

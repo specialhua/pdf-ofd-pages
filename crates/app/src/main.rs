@@ -26,24 +26,19 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 slint::include_modules!();
 
 const DPI: f32 = 144.0;
-#[cfg(feature = "desktop")]
-const PREVIEW_CACHE_LIMIT: usize = 4;
-#[cfg(not(feature = "desktop"))]
 const PREVIEW_CACHE_LIMIT: usize = 2;
 /// 悬停大图缓存**总字节**上限（非单张上限）。
 #[cfg(feature = "desktop")]
-const PREVIEW_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
 const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const PREVIEW_RENDER_CACHE_RESET: usize = 16;
-const WORKER_IDLE_TRIM_TTL: Duration = Duration::from_secs(5);
 const MAX_LOG_LINES: usize = 120;
 
 enum Job {
@@ -448,7 +443,7 @@ fn open_document(
     }
 }
 
-/// 在当前文档作用域内运行后台循环，使 `RenderCache<'a>` 安全绑定到 `&'a Document` 且空闲自动释放。
+/// 在当前文档作用域内运行后台循环，切换文档时自动释放预览缓存并归还堆空闲页。
 #[allow(clippy::too_many_arguments)]
 fn run_document_session(
     doc: &Document,
@@ -462,24 +457,10 @@ fn run_document_session(
     log: &mut DiagnosticLog,
 ) -> SessionEnd {
     let mut previews = PreviewCache::new(PREVIEW_CACHE_LIMIT, PREVIEW_CACHE_MAX_BYTES);
-    let mut pdf_cache: Option<(usize, RenderCache<'_>)> = None;
 
     loop {
-        let job = if pdf_cache.is_some() {
-            match receiver.recv_timeout(WORKER_IDLE_TRIM_TTL) {
-                Ok(job) => job,
-                Err(RecvTimeoutError::Timeout) => {
-                    pdf_cache = None;
-                    memory::trim();
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => return SessionEnd::Disconnected,
-            }
-        } else {
-            match receiver.recv() {
-                Ok(job) => job,
-                Err(_) => return SessionEnd::Disconnected,
-            }
+        let Ok(job) = receiver.recv() else {
+            return SessionEnd::Disconnected;
         };
         let begin = Instant::now();
         match job {
@@ -499,10 +480,12 @@ fn run_document_session(
             }
             Job::Preview(request_revision, index, size, hover_id, rotation) => {
                 let page = if *revision == request_revision {
-                    preview(&mut previews, &mut pdf_cache, doc, index, size, rotation)
+                    preview(&mut previews, doc, index, size, rotation)
                 } else {
                     Err("文档已切换".to_owned())
                 };
+                // 高分辨率大图渲染产生较大临时字形/光栅缓冲，渲染完即刻归还空闲页。
+                memory::trim();
                 let error = match &page {
                     Ok(pixels) => {
                         log.push(format!(
@@ -576,10 +559,9 @@ fn run_document_session(
     }
 }
 
-fn preview<'a>(
+fn preview(
     recent: &mut PreviewCache,
-    pdf_cache: &mut Option<(usize, RenderCache<'a>)>,
-    doc: &'a Document,
+    doc: &Document,
     index: usize,
     size: PreviewSize,
     rotation: Rotation,
@@ -597,22 +579,8 @@ fn preview<'a>(
     let base = if let Some(buffer) = recent.get(key) {
         buffer
     } else {
-        let buffer = match doc {
-            Document::Pdf(_) => {
-                let need_reset =
-                    !matches!(pdf_cache, Some((uses, _)) if *uses < PREVIEW_RENDER_CACHE_RESET);
-                if need_reset {
-                    *pdf_cache = Some((0, RenderCache::new()));
-                }
-                let (uses, cache) = pdf_cache.as_mut().unwrap();
-                *uses += 1;
-                doc.render_rgb8(index, dpi, cache)?
-            }
-            Document::Ofd(..) => {
-                *pdf_cache = None;
-                doc.render_rgb8(index, dpi, &RenderCache::new())?
-            }
-        };
+        // 大图预览字形/轮廓体量大且跨页命中率低，使用局部 RenderCache 渲染完即刻释放。
+        let buffer = doc.render_rgb8(index, dpi, &RenderCache::new())?;
         recent.insert(key, buffer.clone());
         buffer
     };

@@ -1,6 +1,6 @@
 ﻿; Inno Setup 6 安装包脚本（需保持 UTF-8 BOM 编码以正确显示中文名称）
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.1"
+  #define MyAppVersion "2.0.2"
 #endif
 #ifndef MyAppArch
   #define MyAppArch "x64"

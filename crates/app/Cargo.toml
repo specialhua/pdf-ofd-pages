@@ -1,6 +1,6 @@
 [package]
 name = "pdf-ofd-pages"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -26,15 +26,17 @@ tempfile = "3"
 # 基础仅启用软件渲染（零显卡驱动依赖）；开启 desktop feature 时追加 FemtoVG 硬件渲染并保留软件兜底
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# macOS / Windows 桌面端使用 mimalloc 降低多线程渲染碎片并自动向 OS 归还空闲页
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows 桌面端使用 mimalloc 降低多线程渲染碎片并自动向 OS 归还空闲页
 mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Linux / UOS (glibc) 控制 arena 与 malloc_trim；macOS 沿用原生 libmalloc 并配合 malloc_zone_pressure_relief
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # 只为打开 Slint 所用 fontique 的 feature：运行时加载 libfontconfig，交叉编译不需要目标系统的开发包
 fontique = { version = "0.12.0", default-features = false, features = ["fontconfig-dlopen"] }
-# Linux / UOS (glibc) 控制 arena 上限并在切文档/导出/空闲后主动归还堆内存
-libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19.1"
