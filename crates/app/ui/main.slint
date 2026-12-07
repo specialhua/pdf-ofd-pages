@@ -164,6 +164,75 @@ component ToolIcon inherits Rectangle {
         fill: transparent;
         commands: "M 6 9 L 12 15 L 18 9";
     }
+    if root.kind == "diagnostics": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 2 12 H 6 L 9 4 L 15 20 L 18 12 H 22";
+    }
+    if root.kind == "info": Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.stroke-color;
+            stroke-width: root.stroke-size;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            fill: transparent;
+            commands: "M 12 2 a 10 10 0 1 0 0 20 a 10 10 0 1 0 0 -20 M 12 16 v -4.5";
+        }
+        Rectangle {
+            width: root.stroke-size + 0.4px;
+            height: root.stroke-size + 0.4px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height * 0.32 - self.height / 2;
+            border-radius: self.width / 2;
+            background: root.stroke-color;
+        }
+    }
+    if root.kind == "copy": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 9 9 h 10 a 2 2 0 0 1 2 2 v 10 a 2 2 0 0 1 -2 2 H 9 a 2 2 0 0 1 -2 -2 V 11 a 2 2 0 0 1 2 -2 Z M 5 15 H 4 a 2 2 0 0 1 -2 -2 V 4 a 2 2 0 0 1 2 -2 h 9 a 2 2 0 0 1 2 2 v 1";
+    }
+    if root.kind == "external-link": Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 15 3 h 6 v 6 M 10 14 L 21 3 M 18 13 v 6 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 8 a 2 2 0 0 1 2 -2 h 6";
+    }
 }
 
 component IconButton inherits Rectangle {
@@ -571,6 +640,13 @@ export component MainWindow inherits Window {
     in property <string> ofd-confirm-changes;
     in property <string> ofd-confirm-pages-note;
     in property <bool> ofd-confirm-has-selected-stamps;
+    // 关于弹窗
+    in-out property <bool> about-visible;
+    in property <string> about-version: "";
+    in property <string> about-architecture: "";
+    in property <string> about-repo-url: "https://github.com/specialhua/pdf-ofd-pages";
+    in property <string> about-slogan-font: "Georgia";
+    in-out property <bool> about-repo-copied;
     private property <int> removed-count: root.source-page-count - root.page-count;
     private property <bool> show-diagnostics;
     in-out property <int> requested-columns: 5;
@@ -644,6 +720,8 @@ export component MainWindow inherits Window {
     callback confirm-export-pdf-instead();
     callback cancel-export-confirm();
     callback export-diagnostics();
+    callback repo-url-copied();
+    callback repo-url-open-failed();
     callback toggle-page(int);
     callback rotate-page(int, bool);
     callback remove-page(int);
@@ -724,6 +802,13 @@ export component MainWindow inherits Window {
     changed ofd-confirm-visible => {
         root.tooltip-visible = false;
         root.cancel-preview();
+    }
+    changed about-visible => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+        if !root.about-visible {
+            root.about-repo-copied = false;
+        }
     }
     changed busy => {
         if root.busy {
@@ -985,7 +1070,7 @@ export component MainWindow inherits Window {
                     width: root.paper-width;
                     height: thumb.row-paper-height + 30px;
                     thumbnail: thumb;
-                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible;
+                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible && !root.about-visible;
                     toggle => { root.toggle-page(thumb.index); }
                     rotate(cw) => { root.rotate-page(thumb.index, cw); }
                     remove => { root.remove-page(thumb.index); }
@@ -1028,16 +1113,39 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
                 }
-                AboutSlint { height: 70px; }
             }
         }
 
-        // 底栏：左下角诊断开关 + 状态信息，右侧导出摘要、「只看这些页」与导出按钮
+        // 底栏：左下角诊断与关于图标按钮 + 状态信息，右侧导出摘要、「只看这些页」与导出按钮
         HorizontalLayout {
             spacing: 8px;
-            Button {
-                text: root.show-diagnostics ? "返回页面" : "诊断";
-                clicked => { root.show-diagnostics = !root.show-diagnostics; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 5px;
+                    IconButton {
+                        width: 30px;
+                        height: 28px;
+                        icon: "diagnostics";
+                        accent: root.show-diagnostics;
+                        tooltip: root.show-diagnostics ? "返回页面" : "诊断信息";
+                        clicked => {
+                            root.about-visible = false;
+                            root.show-diagnostics = !root.show-diagnostics;
+                        }
+                        tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                    }
+                    IconButton {
+                        width: 30px;
+                        height: 28px;
+                        icon: "info";
+                        accent: root.about-visible;
+                        tooltip: "关于";
+                        clicked => { root.about-visible = !root.about-visible; }
+                        tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                    }
+                }
             }
             Divider { }
             Text {
@@ -1284,6 +1392,308 @@ export component MainWindow inherits Window {
                     text: "继续导出 OFD";
                     primary: true;
                     clicked => { root.confirm-export-ofd(); }
+                }
+            }
+        }
+    }
+
+    // 关于弹窗
+    if root.about-visible: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+        TouchArea {
+            clicked => { root.about-visible = false; }
+        }
+    }
+    if root.about-visible: Rectangle {
+        width: min(470px, root.width - 40px);
+        height: about-layout.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Palette.color-scheme == ColorScheme.dark ? #2b2b2b : #ffffff;
+        border-width: 1px;
+        border-color: Palette.border;
+        border-radius: 10px;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000066;
+        TouchArea { }
+        // 复用 Slint 内置剪贴板链路复制项目地址，无需额外系统命令或依赖
+        repo-copy-input := TextInput {
+            x: 0px;
+            y: 0px;
+            width: 0px;
+            height: 0px;
+            opacity: 0;
+            enabled: false;
+            read-only: true;
+            text: root.about-repo-url;
+        }
+        about-layout := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // 头部：应用图标 + 名称 + 版本号徽标
+            HorizontalLayout {
+                spacing: 14px;
+                alignment: start;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 6px;
+                    clip: true;
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: @image-url("../../../icons/pdf-ofd-pages-128.png");
+                        image-fit: contain;
+                        image-rendering: smooth;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "PDF 与 OFD 页面整理";
+                            font-size: 17px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        if root.about-version != "": VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: ver-label.preferred-width + 14px;
+                                height: 20px;
+                                border-radius: 10px;
+                                background: Palette.accent-background.with-alpha(0.15);
+                                border-width: 1px;
+                                border-color: Palette.accent-background.with-alpha(0.35);
+                                ver-label := Text {
+                                    text: "v\{root.about-version}";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Palette.accent-background;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "pdf-ofd-pages";
+                        font-size: 12px;
+                        opacity: 0.6;
+                    }
+                }
+            }
+
+            // Slogan 独立展示区：衬线斜体 + 字距 + 左侧强调条，与常规说明文字明显区分
+            Rectangle {
+                background: Palette.accent-background.with-alpha(
+                    Palette.color-scheme == ColorScheme.dark ? 0.12 : 0.08
+                );
+                border-width: 1px;
+                border-color: Palette.accent-background.with-alpha(0.26);
+                border-radius: 8px;
+                clip: true;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 4px;
+                    height: parent.height;
+                    background: Palette.accent-background;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 5px;
+                    alignment: center;
+                    Text {
+                        text: "“";
+                        font-family: root.about-slogan-font;
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Palette.accent-background;
+                        opacity: 0.72;
+                        vertical-alignment: top;
+                    }
+                    Text {
+                        text: "Simple, local PDF & OFD page organizer.";
+                        font-family: root.about-slogan-font;
+                        font-size: 15px;
+                        font-weight: 500;
+                        font-italic: true;
+                        letter-spacing: 0.45px;
+                        color: Palette.color-scheme == ColorScheme.dark ? #eaf4ff : #18344c;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "”";
+                        font-family: root.about-slogan-font;
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Palette.accent-background;
+                        opacity: 0.72;
+                        vertical-alignment: bottom;
+                    }
+                }
+            }
+
+            // 元信息卡片：架构、项目地址、开源协议
+            Rectangle {
+                background: Palette.alternate-background;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 8px;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            width: 64px;
+                            text: "运行架构";
+                            font-size: 12px;
+                            opacity: 0.65;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.about-architecture;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Palette.border;
+                        opacity: 0.45;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            width: 64px;
+                            text: "项目地址";
+                            font-size: 12px;
+                            opacity: 0.65;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 26px;
+                            border-radius: 4px;
+                            background: repo-ta.has-hover
+                                ? Palette.accent-background.with-alpha(0.10)
+                                : transparent;
+                            Text {
+                                x: 4px;
+                                width: parent.width - 8px;
+                                height: parent.height;
+                                text: root.about-repo-url;
+                                font-size: 13px;
+                                color: Palette.accent-background;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            repo-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.set-tooltip(false, "点击在浏览器中打开", 0px, 0px);
+                                    if !Platform.open-url(root.about-repo-url) {
+                                        root.repo-url-open-failed();
+                                    }
+                                }
+                                changed has-hover => {
+                                    let pos = self.absolute-position;
+                                    root.set-tooltip(self.has-hover, "点击在浏览器中打开", pos.x + self.width / 2, pos.y + self.height);
+                                }
+                            }
+                        }
+                        IconButton {
+                            width: 26px;
+                            height: 26px;
+                            icon: "external-link";
+                            icon-size: 14px;
+                            flat: true;
+                            tooltip: "在浏览器中打开";
+                            clicked => {
+                                if !Platform.open-url(root.about-repo-url) {
+                                    root.repo-url-open-failed();
+                                }
+                            }
+                            tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                        }
+                        IconButton {
+                            width: 26px;
+                            height: 26px;
+                            icon: root.about-repo-copied ? "check" : "copy";
+                            icon-size: 14px;
+                            flat: true;
+                            accent: root.about-repo-copied;
+                            tooltip: root.about-repo-copied ? "已复制项目地址" : "复制项目地址";
+                            clicked => {
+                                repo-copy-input.select-all();
+                                repo-copy-input.copy();
+                                repo-copy-input.clear-selection();
+                                root.repo-url-copied();
+                            }
+                            tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                        }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Palette.border;
+                        opacity: 0.45;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            width: 64px;
+                            text: "开源协议";
+                            font-size: 12px;
+                            opacity: 0.65;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "Apache-2.0 · 文档本机处理，无需联网";
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            // 底部：Slint 署名徽标 + 关闭按钮
+            HorizontalLayout {
+                spacing: 12px;
+                AboutSlint {
+                    width: 152px;
+                    height: 92px;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+                }
+                VerticalLayout {
+                    alignment: end;
+                    padding-bottom: 10px;
+                    Button {
+                        text: "关闭";
+                        primary: true;
+                        clicked => { root.about-visible = false; }
+                    }
                 }
             }
         }

@@ -132,6 +132,62 @@ fn font_line() -> String {
     format!("系统字体：{} 个（{summary}），加载 {font_ms} ms", db.len())
 }
 
+const SLOGAN_SERIF_CANDIDATES: &[&str] = &[
+    "Georgia",
+    "Noto Serif",
+    "DejaVu Serif",
+    "Liberation Serif",
+    "Noto Serif CJK SC",
+    "FreeSerif",
+];
+
+pub fn about_architecture() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    format!(
+        "{os} · {} · {}",
+        std::env::consts::ARCH,
+        window_backend::build_profile(),
+    )
+}
+
+pub fn initial_slogan_font() -> &'static str {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        "Georgia"
+    } else {
+        "DejaVu Serif"
+    }
+}
+
+fn pick_slogan_font<'a>(installed_families: impl IntoIterator<Item = &'a str>) -> String {
+    let installed: Vec<&str> = installed_families.into_iter().collect();
+    for &candidate in SLOGAN_SERIF_CANDIDATES {
+        if let Some(&matched) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return matched.to_owned();
+        }
+    }
+    initial_slogan_font().to_owned()
+}
+
+/// 从已加载的系统字体中挑选一款可用的衬线字体用于关于页 Slogan。
+pub fn preferred_slogan_font() -> String {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        return initial_slogan_font().to_owned();
+    }
+    let db = fonts::system();
+    pick_slogan_font(
+        db.faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+    )
+}
+
 #[cfg(target_os = "macos")]
 pub fn environment(backend: &str) -> String {
     let name = run("sw_vers", &["-productName"]);
@@ -231,5 +287,22 @@ mod tests {
             fang_only,
             "中文字体 2 个，常见四体：宋体 ✗ / 黑体 ✗ / 楷体 ✓ / 仿宋 ✓"
         );
+    }
+
+    #[test]
+    fn formats_about_architecture_and_picks_installed_serif_font() {
+        let arch = about_architecture();
+        assert!(arch.contains(std::env::consts::ARCH));
+        assert!(arch.contains(window_backend::build_profile()));
+
+        assert_eq!(
+            pick_slogan_font(["Noto Sans", "Liberation Serif", "DejaVu Serif"]),
+            "DejaVu Serif"
+        );
+        assert_eq!(
+            pick_slogan_font(["Noto Sans", "georgia"]),
+            "georgia"
+        );
+        assert_eq!(pick_slogan_font(["Only Sans"]), initial_slogan_font());
     }
 }

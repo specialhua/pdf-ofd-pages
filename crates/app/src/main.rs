@@ -25,7 +25,7 @@ use document::{Document, PreviewSize};
 use hayro::RenderCache;
 use ofd_subset::OfdExportMetadata;
 use pages::{format_ranges, ExportPage, Rotation};
-use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Weak};
+use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, Weak};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
@@ -45,6 +45,7 @@ const PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
 const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 120;
+const REPO_URL: &str = "https://github.com/specialhua/pdf-ofd-pages";
 
 enum Job {
     Open(PathBuf),
@@ -125,6 +126,10 @@ fn selftest(args: &[String]) -> i32 {
 fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::PlatformError> {
     let backend = window_backend::select()?;
     let window = MainWindow::new()?;
+    window.set_about_version(env!("CARGO_PKG_VERSION").into());
+    window.set_about_architecture(report::about_architecture().into());
+    window.set_about_repo_url(REPO_URL.into());
+    window.set_about_slogan_font(report::initial_slogan_font().into());
     let (sender, receiver) = channel::<Job>();
     let weak = window.as_weak();
     let active_revision = Arc::new(AtomicI32::new(0));
@@ -136,6 +141,10 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport);
     std::thread::spawn(move || {
         let environment = report::environment(backend);
+        let slogan_font = report::preferred_slogan_font();
+        let _ = weak.upgrade_in_event_loop(move |window| {
+            window.set_about_slogan_font(slogan_font.into());
+        });
         let mut log = DiagnosticLog::default();
         show_report(&weak, &environment);
         let mut revision = 0i32;
@@ -401,6 +410,29 @@ fn connect(
                 }
             }
         });
+    });
+
+    let weak = window.as_weak();
+    let copied_reset_timer = Rc::new(Timer::default());
+    window.on_repo_url_copied(move || {
+        let Some(window) = weak.upgrade() else { return };
+        window.set_about_repo_copied(true);
+        window.set_status_error(false);
+        window.set_status("已复制项目地址到剪贴板".into());
+        let weak = weak.clone();
+        copied_reset_timer.start(TimerMode::SingleShot, Duration::from_millis(1800), move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_about_repo_copied(false);
+            }
+        });
+    });
+
+    let weak = window.as_weak();
+    window.on_repo_url_open_failed(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_status_error(true);
+            window.set_status("无法打开浏览器，请点击复制项目地址".into());
+        }
     });
 }
 

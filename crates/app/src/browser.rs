@@ -527,6 +527,7 @@ impl Browser {
                 window.set_thumbnail_report("".into());
                 window.set_removed_visible(false);
                 window.set_ofd_confirm_visible(false);
+                window.set_about_visible(false);
                 view.sync_page_meta(&window);
             }
         });
@@ -642,6 +643,10 @@ impl Browser {
                             return EventResult::PreventDefault;
                         }
                         if let Some(window) = view.window.upgrade() {
+                            if window.get_about_visible() {
+                                window.set_about_visible(false);
+                                return EventResult::PreventDefault;
+                            }
                             if window.get_ofd_confirm_visible() {
                                 window.invoke_cancel_export_confirm();
                                 return EventResult::PreventDefault;
@@ -662,6 +667,7 @@ impl Browser {
                             !w.get_busy()
                                 && !w.get_range_input_focused()
                                 && !w.get_ofd_confirm_visible()
+                                && !w.get_about_visible()
                         });
                         if can_handle {
                             if let Key::Character(ch) = &event.logical_key {
