@@ -18,6 +18,7 @@ export struct Thumbnail {
     ready: bool,
     failed: bool,
     selected: bool,
+    has-stamp: bool,
     dragging: bool,
     drop-before: bool,
     drop-after: bool,
@@ -310,6 +311,24 @@ component PageTile inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+        if root.thumbnail.has-stamp: Rectangle {
+            x: 5px;
+            y: 5px;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: #c93b3b.with-alpha(0.14);
+            border-width: 1px;
+            border-color: #c93b3b.with-alpha(0.5);
+            Text {
+                text: "章";
+                color: #b82e2e;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
         if root.thumbnail.rotation != 0: Rectangle {
             x: parent.width - self.width - 4px;
             y: 4px;
@@ -536,6 +555,7 @@ export component MainWindow inherits Window {
     in property <string> report;
     in property <string> thumbnail-report;
     in property <string> status;
+    in property <bool> status-error;
     in property <bool> busy;
     in property <[Thumbnail]> thumbnails;
     in-out property <string> page-ranges;
@@ -546,6 +566,11 @@ export component MainWindow inherits Window {
     // 已移除页面列表
     in property <[RemovedPage]> removed-pages;
     in-out property <bool> removed-visible;
+    // 导出 OFD 风险确认弹窗
+    in-out property <bool> ofd-confirm-visible;
+    in property <string> ofd-confirm-changes;
+    in property <string> ofd-confirm-pages-note;
+    in property <bool> ofd-confirm-has-selected-stamps;
     private property <int> removed-count: root.source-page-count - root.page-count;
     private property <bool> show-diagnostics;
     in-out property <int> requested-columns: 5;
@@ -615,6 +640,9 @@ export component MainWindow inherits Window {
 
     callback open();
     callback export-selection(bool);
+    callback confirm-export-ofd();
+    callback confirm-export-pdf-instead();
+    callback cancel-export-confirm();
     callback export-diagnostics();
     callback toggle-page(int);
     callback rotate-page(int, bool);
@@ -635,6 +663,7 @@ export component MainWindow inherits Window {
     callback restore-page(int);
     callback restore-all();
     callback document-opened(int, [float], bool);
+    callback set-stamped-pages([int]);
     callback thumbnail-window-changed();
     callback grid-moved();
     callback thumbnail-ready(int, int, image, bool, int);
@@ -689,6 +718,10 @@ export component MainWindow inherits Window {
         root.cancel-preview();
     }
     changed removed-visible => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+    }
+    changed ofd-confirm-visible => {
         root.tooltip-visible = false;
         root.cancel-preview();
     }
@@ -952,7 +985,7 @@ export component MainWindow inherits Window {
                     width: root.paper-width;
                     height: thumb.row-paper-height + 30px;
                     thumbnail: thumb;
-                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible;
+                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible;
                     toggle => { root.toggle-page(thumb.index); }
                     rotate(cw) => { root.rotate-page(thumb.index, cw); }
                     remove => { root.remove-page(thumb.index); }
@@ -1012,6 +1045,8 @@ export component MainWindow inherits Window {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 overflow: elide;
+                color: root.status-error ? #d94141 : Palette.foreground;
+                font-weight: root.status-error ? 600 : 400;
             }
             if root.source-page-count > 0: Text {
                 text: root.export-summary;
@@ -1161,6 +1196,95 @@ export component MainWindow inherits Window {
                 font-size: 11px;
                 opacity: 0.65;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    // 导出 OFD 风险确认弹窗（仅在文档含签章、历史版本、完整性清单或扩展节点时显示）
+    if root.ofd-confirm-visible: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+        TouchArea {
+            clicked => { root.cancel-export-confirm(); }
+        }
+    }
+    if root.ofd-confirm-visible: Rectangle {
+        width: min(520px, root.width - 40px);
+        height: confirm-layout.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Palette.color-scheme == ColorScheme.dark ? #2b2b2b : #ffffff;
+        border-width: 1px;
+        border-color: Palette.border;
+        border-radius: 10px;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000066;
+        TouchArea { }
+        confirm-layout := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text {
+                text: "导出 OFD 风险提示";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            Text {
+                text: "原文件保持不变，将另存为新的 OFD 文件，不会修改原始签章数据。但新文件会发生以下结构变更：";
+                wrap: word-wrap;
+                opacity: 0.9;
+            }
+            Rectangle {
+                background: Palette.alternate-background;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 6px;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.ofd-confirm-changes;
+                        wrap: word-wrap;
+                        font-size: 13px;
+                    }
+                }
+            }
+            Rectangle {
+                background: root.ofd-confirm-has-selected-stamps
+                    ? #c93b3b.with-alpha(0.10)
+                    : Palette.accent-background.with-alpha(0.10);
+                border-width: 1px;
+                border-color: root.ofd-confirm-has-selected-stamps
+                    ? #c93b3b.with-alpha(0.45)
+                    : Palette.accent-background.with-alpha(0.4);
+                border-radius: 6px;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.ofd-confirm-pages-note;
+                        wrap: word-wrap;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: root.ofd-confirm-has-selected-stamps ? #b82e2e : Palette.foreground;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: "取消";
+                    clicked => { root.cancel-export-confirm(); }
+                }
+                Button {
+                    text: "改导 PDF";
+                    clicked => { root.confirm-export-pdf-instead(); }
+                }
+                Button {
+                    text: "继续导出 OFD";
+                    primary: true;
+                    clicked => { root.confirm-export-ofd(); }
+                }
             }
         }
     }

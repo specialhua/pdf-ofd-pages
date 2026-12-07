@@ -46,14 +46,17 @@ pub fn save_pdf(
         return Err("请选择要导出的页面".into());
     }
 
-    // Fast path: for unsigned OFD documents, extract & rotate the subset first
-    // before converting to PDF so large OFDs only convert the selected pages.
+    // Fast path: extract, flatten any seals, and rotate only the selected OFD pages
+    // before converting to PDF so large OFDs avoid converting unselected pages.
     if let Document::Ofd(ofd, page_info) = doc {
-        if let Ok(subset) = crate::ofd_subset::extract(ofd, page_info, pages) {
-            let pdf_bytes = subset
-                .to_pdf()
-                .map_err(|e| format!("OFD 转换 PDF 失败：{e}"))?;
-            return write_bytes_atomically(output, &pdf_bytes, "无法写入 PDF");
+        if let Ok(subset) = crate::ofd_subset::extract_with_summary(ofd, page_info, pages) {
+            if subset.unflattened_stamps == 0 {
+                let pdf_bytes = subset
+                    .document
+                    .to_pdf()
+                    .map_err(|e| format!("OFD 转换 PDF 失败：{e}"))?;
+                return write_bytes_atomically(output, &pdf_bytes, "无法写入 PDF");
+            }
         }
     }
 
@@ -235,21 +238,93 @@ fn write_bytes_atomically(output: &Path, bytes: &[u8], prefix: &str) -> Result<(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfdExportSummary {
+    pub flattened_stamps: usize,
+    pub flattened_pages: Vec<u32>,
+    pub unflattened_stamps: usize,
+    pub unflattened_pages: Vec<u32>,
+    pub removed_signatures: bool,
+    pub removed_versions: bool,
+    pub removed_integrity_manifest: bool,
+    pub removed_extensions: bool,
+    pub reference_warnings: Vec<String>,
+}
+
+impl OfdExportSummary {
+    pub fn has_warning(&self) -> bool {
+        self.unflattened_stamps > 0
+    }
+
+    pub fn status_note(&self) -> Option<String> {
+        let mut removed = Vec::new();
+        if self.removed_signatures {
+            removed.push("原电子签名");
+        }
+        if self.removed_versions {
+            removed.push("历史版本");
+        }
+        if self.removed_integrity_manifest {
+            removed.push("完整性清单");
+        }
+        if self.removed_extensions {
+            removed.push("扩展信息");
+        }
+
+        if self.unflattened_stamps > 0 {
+            let pages = crate::pages::format_ranges(&self.unflattened_pages, "、", "–");
+            return Some(format!(
+                "警告：新文件第 {pages} 页有 {} 处印章未能提取，请务必检查该页或改导 PDF",
+                self.unflattened_stamps
+            ));
+        }
+
+        let mut parts = Vec::new();
+        if self.flattened_stamps > 0 {
+            let pages = crate::pages::format_ranges(&self.flattened_pages, "、", "–");
+            parts.push(format!(
+                "已固化第 {pages} 页共 {} 处印章外观",
+                self.flattened_stamps
+            ));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("已移除{}", removed.join("、")));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("{}；请核对新文件完整性", parts.join("，")))
+        }
+    }
+}
+
 pub fn save_ofd(
     doc: &Document,
     source: &Path,
     output: &Path,
     pages: &[ExportPage],
-) -> Result<(), String> {
+) -> Result<OfdExportSummary, String> {
     check_destination(source, output)?;
     let Document::Ofd(ofd, page_info) = doc else {
         return Err("当前文档无法导出为 OFD".into());
     };
-    let subset = crate::ofd_subset::extract(ofd, page_info, pages)?;
+    let subset = crate::ofd_subset::extract_with_summary(ofd, page_info, pages)?;
     let bytes = subset
+        .document
         .to_bytes()
         .map_err(|e| format!("无法生成 OFD：{e}"))?;
-    write_bytes_atomically(output, &bytes, "无法写入 OFD")
+    write_bytes_atomically(output, &bytes, "无法写入 OFD")?;
+    Ok(OfdExportSummary {
+        flattened_stamps: subset.flattened_stamps,
+        flattened_pages: subset.flattened_pages,
+        unflattened_stamps: subset.unflattened_stamps,
+        unflattened_pages: subset.unflattened_pages,
+        removed_signatures: subset.removed_signatures,
+        removed_versions: subset.removed_versions,
+        removed_integrity_manifest: subset.removed_integrity_manifest,
+        removed_extensions: subset.removed_extensions,
+        reference_warnings: subset.reference_warnings,
+    })
 }
 
 fn check_destination(source: &Path, output: &Path) -> Result<(), String> {
@@ -553,5 +628,429 @@ mod tests {
         assert!(!xml.contains("excluded"));
         assert_eq!(xml.matches("<ofd:Action ").count(), 2);
         assert!(xml.contains("https://example.org"));
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 128 {
+            out.push(content.len() as u8);
+        } else {
+            let bytes = content.len().to_be_bytes();
+            let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+            out.push(0x80 | (bytes.len() - first) as u8);
+            out.extend_from_slice(&bytes[first..]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn build_ses_seal_der(picture_type: &str, picture_bytes: &[u8]) -> Vec<u8> {
+        let picture = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x16, picture_type.as_bytes()),
+                der_tlv(0x04, picture_bytes),
+                der_tlv(0x02, &[40]),
+                der_tlv(0x02, &[40]),
+            ]
+            .concat(),
+        );
+        let seal_info = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x30, &[]),
+                der_tlv(0x16, b"seal-test"),
+                der_tlv(0x30, &[]),
+                picture,
+            ]
+            .concat(),
+        );
+        // OID 1.2.156.10197.1.501 (SM3withSM2)
+        let alg_oid = der_tlv(0x06, &[0x2A, 0x81, 0x1C, 0xCF, 0x55, 0x01, 0x83, 0x75]);
+        der_tlv(
+            0x30,
+            &[
+                seal_info,
+                der_tlv(0x04, &[0x30, 0x00]),
+                alg_oid,
+                der_tlv(0x03, &[0x00, 0x01]),
+            ]
+            .concat(),
+        )
+    }
+
+    fn attach_test_signature(
+        doc: &mut ofdrw::OfdDocument,
+        page_id: &str,
+        boundary: [f64; 4],
+        clip: Option<[f64; 4]>,
+        seal_der: Vec<u8>,
+        with_entries_and_tags: bool,
+    ) {
+        let ofd_xml = std::str::from_utf8(doc.entry("OFD.xml").unwrap().unwrap())
+            .unwrap()
+            .replace(
+                "</ofd:DocBody>",
+                "<ofd:Signatures>Doc_0/Signs/Signatures.xml</ofd:Signatures></ofd:DocBody>",
+            );
+        doc.set_entry("OFD.xml", ofd_xml.into_bytes()).unwrap();
+        doc.set_entry(
+            "Doc_0/Signs/Signatures.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016"><ofd:MaxSignId>s001</ofd:MaxSignId><ofd:Signature ID="s001" Type="Seal" BaseLoc="Sign_0/Signature.xml"/></ofd:Signatures>"#
+                .to_vec(),
+        )
+        .unwrap();
+        let [bx, by, bw, bh] = boundary;
+        let clip_attr = clip
+            .map(|[cx, cy, cw, ch]| format!(" Clip=\"{cx} {cy} {cw} {ch}\""))
+            .unwrap_or_default();
+        let sig_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:Signature xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:SignedInfo><ofd:Provider ProviderName=\"test\"/><ofd:SignatureMethod>1.2.156.10197.1.501</ofd:SignatureMethod><ofd:SignatureDateTime>2026-12-07 12:00:00</ofd:SignatureDateTime><ofd:References CheckMethod=\"1.2.156.10197.1.401\"><ofd:Reference FileRef=\"/Doc_0/Document.xml\"><ofd:CheckValue>AA==</ofd:CheckValue></ofd:Reference></ofd:References><ofd:StampAnnot ID=\"st1\" PageRef=\"{page_id}\" Boundary=\"{bx} {by} {bw} {bh}\"{clip_attr}/><ofd:Seal><ofd:BaseLoc>Seal.esl</ofd:BaseLoc></ofd:Seal></ofd:SignedInfo><ofd:SignedValue>SignedValue.dat</ofd:SignedValue></ofd:Signature>"
+        );
+        doc.set_entry("Doc_0/Signs/Sign_0/Signature.xml", sig_xml.into_bytes())
+            .unwrap();
+        doc.set_entry("Doc_0/Signs/Sign_0/Seal.esl", seal_der)
+            .unwrap();
+        doc.set_entry("Doc_0/Signs/Sign_0/SignedValue.dat", vec![0x30, 0x00])
+            .unwrap();
+
+        if with_entries_and_tags {
+            doc.set_entry(
+                "OFDEntries.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><ofd:DocEntries xmlns:ofd="http://www.ofdspec.org/2016" ID="1"><ofd:SignedValue>/Doc_0/Signs/Sign_0/SignedValue.dat</ofd:SignedValue></ofd:DocEntries>"#
+                    .to_vec(),
+            )
+            .unwrap();
+            let doc_xml = std::str::from_utf8(doc.entry("Doc_0/Document.xml").unwrap().unwrap())
+                .unwrap()
+                .replace(
+                    "</ofd:Document>",
+                    "<ofd:CustomTags>Tags/CustomTags.xml</ofd:CustomTags><ofd:Extensions>Extensions.xml</ofd:Extensions></ofd:Document>",
+                );
+            doc.set_entry("Doc_0/Document.xml", doc_xml.into_bytes())
+                .unwrap();
+            doc.set_entry(
+                "Doc_0/Tags/CustomTags.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><ofd:CustomTags xmlns:ofd="http://www.ofdspec.org/2016"/>"#
+                    .to_vec(),
+            )
+            .unwrap();
+            doc.set_entry(
+                "Doc_0/Extensions.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><ofd:Extensions xmlns:ofd="http://www.ofdspec.org/2016"/>"#
+                    .to_vec(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn signed_ofd_flattens_png_seal_and_supports_rotation_and_unstamped_pages() {
+        use image::ImageEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("signed.ofd");
+        let target_stamped = dir.path().join("stamped.ofd");
+        let target_rotated = dir.path().join("rotated.ofd");
+        let target_unstamped = dir.path().join("unstamped.ofd");
+
+        let mut original = ofdrw::OfdDocument::new();
+        original.add_blank_page(100.0, 150.0).unwrap();
+        original.add_blank_page(100.0, 150.0).unwrap();
+        let page1_id = original.pages().unwrap()[0].id.clone();
+
+        // Semi-transparent red seal PNG (8x8: 4 quadrants of 4x4 px each)
+        let mut seal_png = Vec::new();
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = match (x < 4, y < 4) {
+                    (true, true) => [220, 20, 20, 255],
+                    (false, true) => [220, 20, 20, 128],
+                    (true, false) => [0, 0, 0, 0],
+                    (false, false) => [220, 20, 20, 255],
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+        image::codecs::png::PngEncoder::new(&mut seal_png)
+            .write_image(&rgba, 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+
+        attach_test_signature(
+            &mut original,
+            &page1_id,
+            [30.0, 40.0, 40.0, 40.0],
+            None,
+            build_ses_seal_der("PNG", &seal_png),
+            true,
+        );
+        original.save(&source).unwrap();
+
+        let opened = Document::open(&source).unwrap();
+        let original_reopened = ofdrw::OfdDocument::open(&source).unwrap();
+
+        // 1. Extract stamped page 1 -> seal is flattened, signatures & OFDEntries removed, pixels match!
+        let summary = save_ofd(&opened, &source, &target_stamped, &plain_pages(&[1])).unwrap();
+        assert_eq!(summary.flattened_stamps, 1);
+        assert!(summary.removed_signatures);
+        assert!(summary.removed_integrity_manifest);
+        let subset = ofdrw::OfdDocument::open(&target_stamped).unwrap();
+        assert!(subset.signatures().unwrap().is_empty());
+        assert!(subset.entry("OFDEntries.xml").unwrap().is_none());
+        assert!(subset.entry("Doc_0/Signs/Signatures.xml").unwrap().is_none());
+        assert!(subset.validate_references().unwrap().is_empty());
+        let actual = subset.page_rgba(0, 48.0).unwrap();
+        let expected = original_reopened.page_rgba(0, 48.0).unwrap();
+        assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+        // 校验 4 个象限中心像素（全红、半透明红、全透明白、全红）与原签章完全一致。
+        let px_at = |img: &ofdrw::PageRgba, mm_x: f64, mm_y: f64| -> [u8; 4] {
+            let x = ((mm_x / 100.0) * f64::from(img.width)).round() as usize;
+            let y = ((mm_y / 150.0) * f64::from(img.height)).round() as usize;
+            let off = (y * img.width as usize + x) * 4;
+            [
+                img.pixels[off],
+                img.pixels[off + 1],
+                img.pixels[off + 2],
+                img.pixels[off + 3],
+            ]
+        };
+        for (mx, my) in [(40.0, 50.0), (60.0, 50.0), (40.0, 70.0), (60.0, 70.0), (10.0, 10.0)] {
+            let a = px_at(&actual, mx, my);
+            let e = px_at(&expected, mx, my);
+            for c in 0..4 {
+                assert!(
+                    a[c].abs_diff(e[c]) <= 2,
+                    "pixel mismatch at ({mx}, {my}) mm: actual={a:?}, expected={e:?}"
+                );
+            }
+        }
+        // 透明象限 (40, 70) 应保持白底不遮挡，不透明红象限 (40, 50) 应呈红色。
+        assert_eq!(px_at(&actual, 40.0, 70.0), [255, 255, 255, 255]);
+        assert!(px_at(&actual, 40.0, 50.0)[0] > 200 && px_at(&actual, 40.0, 50.0)[1] < 40);
+
+        // 2. Extract stamped page 1 rotated 90 CW -> dimensions swap and red seal stays visible.
+        let rotated_summary = save_ofd(
+            &opened,
+            &source,
+            &target_rotated,
+            &[ExportPage {
+                source_page: 1,
+                rotation: Rotation::Deg90,
+            }],
+        )
+        .unwrap();
+        assert_eq!(rotated_summary.flattened_stamps, 1);
+        let rotated_doc = ofdrw::OfdDocument::open(&target_rotated).unwrap();
+        assert!(rotated_doc.validate_references().unwrap().is_empty());
+        assert_eq!(
+            rotated_doc.pages().unwrap()[0].physical_box,
+            Some([0.0, 0.0, 150.0, 100.0])
+        );
+        let rotated_rgba = rotated_doc.page_rgba(0, 48.0).unwrap();
+        assert!(rotated_rgba
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[1] < 80 && px[2] < 80));
+
+        // 3. Extract unstamped page 2 -> no stamps flattened, signature cleanly stripped.
+        let unstamped_summary =
+            save_ofd(&opened, &source, &target_unstamped, &plain_pages(&[2])).unwrap();
+        assert_eq!(unstamped_summary.flattened_stamps, 0);
+        assert!(unstamped_summary.removed_signatures);
+        let unstamped_doc = ofdrw::OfdDocument::open(&target_unstamped).unwrap();
+        assert!(unstamped_doc.signatures().unwrap().is_empty());
+        assert!(unstamped_doc.validate_references().unwrap().is_empty());
+        assert_eq!(
+            unstamped_doc.page_rgba(0, 48.0).unwrap().pixels,
+            original_reopened.page_rgba(1, 48.0).unwrap().pixels
+        );
+    }
+
+    #[test]
+    fn signed_ofd_flattens_clipped_straddling_seal_and_nested_ofd_seal() {
+        use image::ImageEncoder;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: Clipped (骑缝章) PNG seal
+        let mut clipped_doc = ofdrw::OfdDocument::new();
+        clipped_doc.add_blank_page(100.0, 150.0).unwrap();
+        let page_id = clipped_doc.pages().unwrap()[0].id.clone();
+        // Left half red, right half blue
+        let mut two_tone = Vec::new();
+        let mut pixels = Vec::new();
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    pixels.extend_from_slice(&[220, 10, 10, 255]);
+                } else {
+                    pixels.extend_from_slice(&[10, 10, 220, 255]);
+                }
+            }
+        }
+        image::codecs::png::PngEncoder::new(&mut two_tone)
+            .write_image(&pixels, 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        attach_test_signature(
+            &mut clipped_doc,
+            &page_id,
+            [60.0, 50.0, 40.0, 40.0],
+            Some([20.0, 0.0, 20.0, 40.0]),
+            build_ses_seal_der("PNG", &two_tone),
+            false,
+        );
+        let clipped_src = dir.path().join("clipped.ofd");
+        let clipped_out = dir.path().join("clipped_out.ofd");
+        clipped_doc.save(&clipped_src).unwrap();
+        let summary = save_ofd(
+            &Document::open(&clipped_src).unwrap(),
+            &clipped_src,
+            &clipped_out,
+            &plain_pages(&[1]),
+        )
+        .unwrap();
+        assert_eq!(summary.flattened_stamps, 1);
+        let subset = ofdrw::OfdDocument::open(&clipped_out).unwrap();
+        assert!(subset.validate_references().unwrap().is_empty());
+        let rendered = subset.page_rgba(0, 48.0).unwrap();
+        // Only the blue right half should be present; red left half was clipped away.
+        assert!(rendered
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[2] > 200 && px[0] < 50));
+        assert!(!rendered
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[2] < 50));
+
+        // Case B: Nested OFD vector seal
+        let mut seal_ofd = ofdrw::OfdDocument::new();
+        let mut red_png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut red_png)
+            .write_image(&[210, 20, 20, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        seal_ofd.add_image_page(&red_png, "PNG", 40.0, 40.0).unwrap();
+        let seal_ofd_bytes = seal_ofd.to_bytes().unwrap();
+
+        let mut nested_doc = ofdrw::OfdDocument::new();
+        nested_doc.add_blank_page(100.0, 150.0).unwrap();
+        let page_id = nested_doc.pages().unwrap()[0].id.clone();
+        attach_test_signature(
+            &mut nested_doc,
+            &page_id,
+            [20.0, 30.0, 40.0, 40.0],
+            None,
+            build_ses_seal_der("ofd", &seal_ofd_bytes),
+            false,
+        );
+        let nested_src = dir.path().join("nested.ofd");
+        let nested_out = dir.path().join("nested_out.ofd");
+        nested_doc.save(&nested_src).unwrap();
+        let orig_nested = ofdrw::OfdDocument::open(&nested_src).unwrap();
+        let summary = save_ofd(
+            &Document::open(&nested_src).unwrap(),
+            &nested_src,
+            &nested_out,
+            &plain_pages(&[1]),
+        )
+        .unwrap();
+        assert_eq!(summary.flattened_stamps, 1);
+        let subset = ofdrw::OfdDocument::open(&nested_out).unwrap();
+        assert!(subset.signatures().unwrap().is_empty());
+        assert!(subset.validate_references().unwrap().is_empty());
+        let actual = subset.page_rgba(0, 48.0).unwrap();
+        let expected = orig_nested.page_rgba(0, 48.0).unwrap();
+        assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+        let total_pixels = (actual.width * actual.height) as usize;
+        // 仅允许 ImageObject 边界 clipPath 引起的 1px 抗锯齿差异，其余像素（含全部内部印章区）须完全一致。
+        let diff_pixels = actual
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_pixels * 100 < total_pixels,
+            "too many differing pixels: {diff_pixels} / {total_pixels}"
+        );
+        // 印章中心点 (40mm, 50mm) 必须与原带章页一致呈红色。
+        let cx = ((40.0 / 100.0) * f64::from(actual.width)).round() as usize;
+        let cy = ((50.0 / 150.0) * f64::from(actual.height)).round() as usize;
+        let off = (cy * actual.width as usize + cx) * 4;
+        assert_eq!(&actual.pixels[off..off + 4], &expected.pixels[off..off + 4]);
+        assert!(actual.pixels[off] > 200 && actual.pixels[off + 1] < 40);
+    }
+
+    #[test]
+    fn signed_ofd_with_versions_and_unknown_extensions_and_unextractable_seal_still_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("versions_and_private_seal.ofd");
+        let target = dir.path().join("exported.ofd");
+
+        let mut doc = ofdrw::OfdDocument::new();
+        doc.add_blank_page(100.0, 150.0).unwrap();
+        doc.add_blank_page(100.0, 150.0).unwrap();
+        let page2_id = doc.pages().unwrap()[1].id.clone();
+
+        // Attach a proprietary non-SES seal on page 2, plus Versions and vendor extensions.
+        attach_test_signature(
+            &mut doc,
+            &page2_id,
+            [20.0, 30.0, 40.0, 40.0],
+            None,
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            true,
+        );
+        let ofd_xml = std::str::from_utf8(doc.entry("OFD.xml").unwrap().unwrap())
+            .unwrap()
+            .replace(
+                "</ofd:DocBody>",
+                "<ofd:Versions><ofd:Version ID=\"v1\" Index=\"0\" Current=\"true\" BaseLoc=\"Doc_0/DocVersion.xml\"/></ofd:Versions><ofd:VendorExt>x</ofd:VendorExt></ofd:DocBody>",
+            );
+        doc.set_entry("OFD.xml", ofd_xml.into_bytes()).unwrap();
+        let doc_xml = std::str::from_utf8(doc.entry("Doc_0/Document.xml").unwrap().unwrap())
+            .unwrap()
+            .replace(
+                "</ofd:CommonData>",
+                "<ofd:VendorCommon>y</ofd:VendorCommon></ofd:CommonData>",
+            );
+        doc.set_entry("Doc_0/Document.xml", doc_xml.into_bytes())
+            .unwrap();
+        doc.save(&source).unwrap();
+
+        let opened = Document::open(&source).unwrap();
+        let meta = opened.ofd_export_metadata().unwrap();
+        assert!(meta.needs_confirmation());
+        assert!(meta.has_signatures);
+        assert!(meta.has_versions);
+        assert!(meta.has_integrity_manifest);
+        assert!(meta.has_stripped_extensions);
+        assert_eq!(meta.stamped_source_pages, [2].into());
+
+        // Export only page 2 (becomes new page 1): must succeed despite Versions, VendorExt, and private seal.
+        let summary = save_ofd(&opened, &source, &target, &plain_pages(&[2])).unwrap();
+        assert!(summary.removed_signatures);
+        assert!(summary.removed_versions);
+        assert!(summary.removed_integrity_manifest);
+        assert!(summary.removed_extensions);
+        assert_eq!(summary.unflattened_stamps, 1);
+        assert_eq!(summary.unflattened_pages, vec![1]);
+        assert!(summary.has_warning());
+        assert!(summary
+            .status_note()
+            .unwrap()
+            .contains("新文件第 1 页有 1 处印章未能提取"));
+
+        let subset = ofdrw::OfdDocument::open(&target).unwrap();
+        assert_eq!(subset.pages().unwrap().len(), 1);
+        assert!(subset.signatures().unwrap().is_empty());
+        assert!(subset.validate_references().unwrap().is_empty());
     }
 }

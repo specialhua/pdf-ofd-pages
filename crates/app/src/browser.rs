@@ -391,6 +391,8 @@ struct State {
     export_only: bool,
     /// 网格位置 -> `pages.entries` 下标。未筛选时为恒等映射。
     view: Vec<usize>,
+    /// 含电子签章外观的源页索引（0-based）。
+    stamped_sources: HashSet<usize>,
 }
 
 impl State {
@@ -515,6 +517,7 @@ impl Browser {
             state.drag = None;
             state.export_only = false;
             state.view.clear();
+            state.stamped_sources.clear();
             state.is_ofd = is_ofd;
             state.cache.clear();
             state.pending.retain(|(rev, _), _| *rev == revision);
@@ -523,8 +526,22 @@ impl Browser {
             if let Some(window) = view.window.upgrade() {
                 window.set_thumbnail_report("".into());
                 window.set_removed_visible(false);
+                window.set_ofd_confirm_visible(false);
                 view.sync_page_meta(&window);
             }
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_set_stamped_pages(move |pages| {
+            {
+                let mut state = view.state.borrow_mut();
+                state.stamped_sources = pages
+                    .iter()
+                    .filter(|&p| p > 0)
+                    .map(|p| (p - 1) as usize)
+                    .collect();
+            }
+            view.refresh();
         });
 
         let view = Rc::clone(&browser);
@@ -625,6 +642,10 @@ impl Browser {
                             return EventResult::PreventDefault;
                         }
                         if let Some(window) = view.window.upgrade() {
+                            if window.get_ofd_confirm_visible() {
+                                window.invoke_cancel_export_confirm();
+                                return EventResult::PreventDefault;
+                            }
                             if window.get_removed_visible() {
                                 window.set_removed_visible(false);
                                 return EventResult::PreventDefault;
@@ -637,10 +658,11 @@ impl Browser {
                     #[cfg(not(target_os = "macos"))]
                     let primary = mods.control_key() && !mods.super_key() && !mods.alt_key();
                     if primary {
-                        let can_handle = view
-                            .window
-                            .upgrade()
-                            .is_some_and(|w| !w.get_busy() && !w.get_range_input_focused());
+                        let can_handle = view.window.upgrade().is_some_and(|w| {
+                            !w.get_busy()
+                                && !w.get_range_input_focused()
+                                && !w.get_ofd_confirm_visible()
+                        });
                         if can_handle {
                             if let Key::Character(ch) = &event.logical_key {
                                 match ch.to_ascii_lowercase().as_str() {
@@ -945,6 +967,7 @@ impl Browser {
                     window.set_page_ranges("".into());
                 }
                 if changed {
+                    window.set_status_error(false);
                     window.set_status(
                         if selected {
                             "已全选"
@@ -962,6 +985,7 @@ impl Browser {
         window.on_invert_selection(move || {
             if view.state.borrow_mut().pages.invert_selection() {
                 if let Some(window) = view.window.upgrade() {
+                    window.set_status_error(false);
                     window.set_status("已反选（可撤销）".into());
                 }
             }
@@ -1020,9 +1044,18 @@ impl Browser {
         window.on_add_page_ranges(move || {
             if let Some(window) = view.window.upgrade() {
                 match view.add_page_ranges(&window) {
-                    Ok(0) => window.set_status("输入的页面已选中".into()),
-                    Ok(added) => window.set_status(format!("已追加 {added} 页").into()),
-                    Err(error) => window.set_status(error.into()),
+                    Ok(0) => {
+                        window.set_status_error(false);
+                        window.set_status("输入的页面已选中".into());
+                    }
+                    Ok(added) => {
+                        window.set_status_error(false);
+                        window.set_status(format!("已追加 {added} 页").into());
+                    }
+                    Err(error) => {
+                        window.set_status_error(true);
+                        window.set_status(error.into());
+                    }
                 }
             }
         });
@@ -1048,6 +1081,7 @@ impl Browser {
         self.state.borrow_mut().grid = None;
         if let Some(window) = self.window.upgrade() {
             self.sync_page_meta(&window);
+            window.set_status_error(false);
             window.set_status(status.into());
         }
         self.refresh();
@@ -1313,6 +1347,7 @@ impl Browser {
                 {
                     state.preview_pending = Some(hover_id);
                 } else {
+                    window.set_status_error(true);
                     window.set_status("后台任务已退出，请重新启动程序".into());
                 }
             }
@@ -1334,6 +1369,7 @@ impl Browser {
             return;
         }
         if !error.is_empty() {
+            window.set_status_error(true);
             window.set_status(error);
             return;
         }
@@ -1491,6 +1527,7 @@ impl Browser {
                     ready,
                     failed,
                     selected: page.selected,
+                    has_stamp: state.stamped_sources.contains(&page.source_index),
                     dragging: drag.is_some_and(|d| d.from == slot),
                     drop_before: drag.is_some_and(|d| d.target == Some((slot, false))),
                     drop_after: drag.is_some_and(|d| d.target == Some((slot, true))),

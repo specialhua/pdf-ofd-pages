@@ -73,6 +73,13 @@ impl Document {
         }
     }
 
+    pub fn ofd_export_metadata(&self) -> Option<crate::ofd_subset::OfdExportMetadata> {
+        match self {
+            Self::Pdf(_) => None,
+            Self::Ofd(ofd, pages) => Some(crate::ofd_subset::inspect(ofd, pages)),
+        }
+    }
+
     #[cfg(test)]
     pub fn thumbnail(&self, index: usize, edge: u32) -> Result<PageImage, String> {
         self.render(index, self.thumbnail_dpi(index, edge)?)
