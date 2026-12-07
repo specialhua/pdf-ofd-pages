@@ -15,13 +15,31 @@
 
 ## 3. 截图
 
-### 主窗口
-
-![macOS 主程序窗口](docs/screenshots/主程序窗口.png)
-
-### 悬停大图预览
-
-![macOS 悬停大图预览](docs/screenshots/大图预览.png)
+<table>
+  <tr>
+    <td colspan="2" align="center">
+      <strong>主程序窗口</strong><br />
+      <img src="docs/screenshots/主程序窗口.png" alt="主程序窗口" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>悬停大图预览</strong><br />
+      <img src="docs/screenshots/大图预览.png" alt="悬停大图预览" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <strong>OFD 导出风险提示</strong><br />
+      <img src="docs/screenshots/ofd导出预警.png" alt="OFD 导出风险提示" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>已移除页面找回与预览</strong><br />
+      <img src="docs/screenshots/删除页面预览.png" alt="已移除页面找回与预览" width="100%" />
+    </td>
+    <td width="50%"></td>
+  </tr>
+</table>
 
 ## 4. 使用
 
@@ -109,7 +127,9 @@ pdf-ofd-pages/
 │   ├── roadmap.md                # 已完成的版本改动和后续计划
 │   └── screenshots/              # README 使用的界面截图
 │       ├── 主程序窗口.png
-│       └── 大图预览.png
+│       ├── 大图预览.png
+│       ├── ofd导出预警.png
+│       └── 删除页面预览.png
 ├── icons/                        # 各尺寸的应用图标
 │   ├── pdf-ofd-pages-16.png
 │   ├── pdf-ofd-pages-24.png
