@@ -15,6 +15,7 @@ mod memory;
 mod ofd_seal;
 mod ofd_subset;
 mod pages;
+mod perf;
 mod report;
 mod screen_preview;
 mod thumb_codec;
@@ -72,9 +73,13 @@ impl ExportFormat {
 fn main() {
     memory::init();
     let started = Instant::now();
+    perf::init(started);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest") {
         std::process::exit(selftest(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--bench") {
+        std::process::exit(bench(&args[1..]));
     }
     if let Err(error) = run_gui(initial_file(&args), started) {
         eprintln!("无法启动界面：{error}");
@@ -123,6 +128,200 @@ fn selftest(args: &[String]) -> i32 {
     i32::from(failed > 0)
 }
 
+fn print_render_timings(doc: &Document, stage: &str) {
+    if let Document::Ofd(session) = doc {
+        if let Some(t) = session.take_render_timings() {
+            let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+            println!(
+                "  {stage}_worker_sum_ms: fontdb_clone={:.2} embedded_fonts={:.2} tree_from_str={:.2} resvg_render={:.2} | cache hits={} misses={} bypasses={}",
+                ms(t.fontdb_clone), ms(t.embedded_fonts), ms(t.parse_tree), ms(t.rasterize),
+                t.hits, t.misses, t.bypasses,
+            );
+        }
+    }
+}
+
+/// 面向用户体验指标的无界面发布版基准测试：
+/// 用法：`--bench 文件 [--edge 576] [--runs 2] [--workers N] [--export-pdf 路径]`
+fn bench(args: &[String]) -> i32 {
+    let Some(file) = args.first() else {
+        eprintln!("用法：--bench 文件 [--edge 576] [--runs 2] [--workers N] [--export-pdf 路径]");
+        return 1;
+    };
+    let mut edge: u32 = 576;
+    let mut runs: usize = 2;
+    let mut workers: usize = thumbnails::worker_count();
+    let mut export_pdf: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--edge" if i + 1 < args.len() => {
+                edge = args[i + 1].parse().unwrap_or(edge);
+                i += 2;
+            }
+            "--runs" if i + 1 < args.len() => {
+                runs = args[i + 1].parse().unwrap_or(runs).max(1);
+                i += 2;
+            }
+            "--workers" if i + 1 < args.len() => {
+                workers = args[i + 1].parse().unwrap_or(workers).max(1);
+                i += 2;
+            }
+            "--export-pdf" if i + 1 < args.len() => {
+                export_pdf = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let env_t0 = Instant::now();
+    let _env = report::environment("无界面");
+    let _slogan = report::preferred_slogan_font();
+    let startup_env_ms = env_t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "=== bench: {file} (profile={}, edge={edge}px, workers={workers}, runs={runs}) ===",
+        window_backend::build_profile()
+    );
+    println!("cold_env_report_and_fonts_ms = {startup_env_ms:.1}");
+
+    let path = Path::new(file);
+    for run in 1..=runs {
+        let open_t0 = Instant::now();
+        let (doc, timings) = match Document::open_timed(path) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("打开失败：{err}");
+                return 1;
+            }
+        };
+        let meta_t0 = Instant::now();
+        let meta = doc.ofd_export_metadata();
+        let meta_ms = meta_t0.elapsed().as_secs_f64() * 1000.0;
+        let ratios = doc.page_ratios();
+        let to_grid_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        let count = doc.page_count();
+        let first_screen = count.min(12);
+
+        if run == 1 {
+            if let Some(ref pdf_out) = export_pdf {
+                if let Document::Ofd(ref session) = doc {
+                    match session.document().to_pdf() {
+                        Ok(bytes) => {
+                            if let Err(err) = std::fs::write(pdf_out, &bytes) {
+                                eprintln!("写出对照 PDF 失败：{err}");
+                            } else {
+                                println!("exported_control_pdf = {} ({} bytes)", pdf_out.display(), bytes.len());
+                            }
+                        }
+                        Err(err) => eprintln!("OFD 转对照 PDF 失败：{err}"),
+                    }
+                }
+            }
+        }
+
+        // 并发渲染首屏（最多 12 页），统计首张完成、首屏全部完成与逐页耗时
+        let next_page = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if let Document::Ofd(session) = &doc {
+            session.enable_render_timing();
+        }
+        let render_t0 = Instant::now();
+        let doc_arc = Arc::new(doc);
+
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_page = Arc::clone(&next_page);
+            let doc_arc = Arc::clone(&doc_arc);
+            handles.push(std::thread::spawn(move || {
+                let cache = RenderCache::new();
+                let mut completed = Vec::new();
+                loop {
+                    let idx = next_page.fetch_add(1, Ordering::Relaxed);
+                    if idx >= first_screen {
+                        break;
+                    }
+                    let t = Instant::now();
+                    match doc_arc.thumbnail_dpi(idx, edge)
+                        .and_then(|dpi| doc_arc.render_rgb8(idx, dpi, &cache))
+                    {
+                        Ok(_) => completed.push((idx, t.elapsed(), open_t0.elapsed())),
+                        Err(error) => eprintln!("第 {} 页缩略图失败：{error}", idx + 1),
+                    }
+                }
+                completed
+            }));
+        }
+        let mut completed = Vec::new();
+        let mut worker_failed = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(pages) => completed.extend(pages),
+                Err(_) => worker_failed = true,
+            }
+        }
+        let tiles_wall_ms = render_t0.elapsed().as_secs_f64() * 1000.0;
+        println!("run#{run}: tiles_ok={}/{first_screen}", completed.len());
+        if worker_failed || completed.is_empty() || completed.len() != first_screen {
+            eprintln!("run#{run} 无效：首屏未成功完成（worker_failed={worker_failed}）");
+            return 1;
+        }
+        let ready_times = completed.iter().map(|(_, _, ready)| *ready);
+        let to_first_tile_ms = ready_times.clone().min().unwrap().as_secs_f64() * 1000.0;
+        let to_first_screen_ms = ready_times.max().unwrap().as_secs_f64() * 1000.0;
+        let mut times: Vec<_> = completed.into_iter()
+            .map(|(idx, elapsed, _)| (idx, elapsed.as_secs_f64() * 1000.0)).collect();
+        print_render_timings(&doc_arc, "thumbnail");
+        times.sort_by_key(|&(idx, _)| idx);
+        let mut sorted_ms: Vec<f64> = times.iter().map(|&(_, ms)| ms).collect();
+        sorted_ms.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = sorted_ms.get(sorted_ms.len() / 2).copied().unwrap_or(0.0);
+
+        // 单独测一次悬停大图（1600x1200），区分渲染与 RGB8 转换
+        let hover_size = PreviewSize {
+            width: 1600,
+            height: 1200,
+        };
+        let (hover_render_ms, hover_rgb8_ms, hover_dims) = match doc_arc
+            .preview_dpi(0, hover_size)
+            .and_then(|dpi| doc_arc.render_timed_split(0, dpi))
+        {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("run#{run} 悬停预览失败：{error}");
+                return 1;
+            }
+        };
+        print_render_timings(&doc_arc, "hover");
+
+        let stamps = meta.as_ref().map_or(0, |m| m.stamped_source_pages.len());
+        let session_stats = match doc_arc.as_ref() {
+            Document::Ofd(session) => {
+                let s = session.stats();
+                format!(
+                    " | session_stats(pages_scans={}, src_xml={}, page_res={})",
+                    s.pages_scans, s.source_xml_parses, s.page_res_parses
+                )
+            }
+            Document::Pdf(_) => String::new(),
+        };
+        println!(
+            "run#{run}: pages={count} (ratios={}, stamps={stamps}) | open_io={:.1}ms pages_parse={:.1}ms meta={:.1}ms => to_grid={to_grid_ms:.1}ms | first_tile={to_first_tile_ms:.1}ms first_screen({first_screen}p)={to_first_screen_ms:.1}ms (tiles_wall={tiles_wall_ms:.1}ms, median_tile={median_ms:.1}ms) | hover_p1({}x{}): render={hover_render_ms:.1}ms rgb8={hover_rgb8_ms:.1}ms{session_stats}",
+            ratios.len(),
+            timings.open_io_ms,
+            timings.pages_parse_ms,
+            meta_ms,
+            hover_dims.0,
+            hover_dims.1,
+        );
+        let per_page: Vec<String> = times
+            .iter()
+            .map(|(idx, ms)| format!("p{}={ms:.1}", idx + 1))
+            .collect();
+        println!("  per_page_ms: {}", per_page.join(" "));
+    }
+    0
+}
+
 fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::PlatformError> {
     let backend = window_backend::select()?;
     let window = MainWindow::new()?;
@@ -139,14 +338,27 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     let ofd_meta: Arc<Mutex<Option<OfdExportMetadata>>> = Arc::new(Mutex::new(None));
     let worker_ofd_meta = Arc::clone(&ofd_meta);
     let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport);
-    std::thread::spawn(move || {
-        let environment = report::environment(backend);
-        let slogan_font = report::preferred_slogan_font();
-        let _ = weak.upgrade_in_event_loop(move |window| {
-            window.set_about_slogan_font(slogan_font.into());
+    let diagnostics = Arc::new(Mutex::new(DiagnosticLog::default()));
+    {
+        let diagnostics = Arc::clone(&diagnostics);
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            perf::log("env_report_start", backend);
+            let environment = report::environment(backend);
+            let slogan_font = report::preferred_slogan_font();
+            perf::log("env_report_done", &format!("slogan_font={slogan_font}"));
+            let report_text = {
+                let mut log = diagnostics.lock().unwrap();
+                log.set_environment(environment);
+                log.format()
+            };
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.set_about_slogan_font(slogan_font.into());
+                window.set_report(report_text.into());
+            });
         });
-        let mut log = DiagnosticLog::default();
-        show_report(&weak, &environment);
+    }
+    std::thread::spawn(move || {
         let mut revision = 0i32;
         let mut next_doc: Option<(Document, PathBuf)> = None;
         loop {
@@ -159,8 +371,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                     &thumbnail_pool,
                     &receiver,
                     &weak,
-                    &environment,
-                    &mut log,
+                    &diagnostics,
                     &worker_dir,
                     &worker_ofd_meta,
                 ) {
@@ -184,8 +395,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                         &active_revision,
                         &thumbnail_pool,
                         &weak,
-                        &environment,
-                        &mut log,
+                        &diagnostics,
                         &worker_dir,
                         &worker_ofd_meta,
                         begin,
@@ -195,8 +405,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                 }
                 Job::Preview(request_revision, index, _size, hover_id, _rotation) => {
                     let error = "文档已切换".to_owned();
-                    log.push(error.clone());
-                    let report = log.format(&environment);
+                    let report = push_diagnostic(&diagnostics, error.clone());
                     let _ = weak.upgrade_in_event_loop(move |window| {
                         window.set_report(report.into());
                         window.invoke_preview_ready(
@@ -558,17 +767,17 @@ fn submit(window: &MainWindow, sender: &Sender<Job>, job: Job) {
     }
 }
 
-fn show_report(weak: &Weak<MainWindow>, text: &str) {
-    let text = text.to_owned();
-    let _ = weak.upgrade_in_event_loop(move |window| window.set_report(text.into()));
-}
-
 #[derive(Default)]
 struct DiagnosticLog {
+    environment: String,
     entries: VecDeque<String>,
 }
 
 impl DiagnosticLog {
+    fn set_environment(&mut self, environment: String) {
+        self.environment = environment;
+    }
+
     fn push(&mut self, entry: String) {
         if self.entries.len() >= MAX_LOG_LINES {
             self.entries.pop_front();
@@ -576,7 +785,7 @@ impl DiagnosticLog {
         self.entries.push_back(entry);
     }
 
-    fn format(&self, environment: &str) -> String {
+    fn format(&self) -> String {
         let mut text = String::new();
         for (i, line) in self.entries.iter().enumerate() {
             if i > 0 {
@@ -584,12 +793,36 @@ impl DiagnosticLog {
             }
             text.push_str(line);
         }
-        if text.is_empty() {
-            environment.to_owned()
+        let env = if self.environment.is_empty() {
+            "环境信息加载中…"
         } else {
-            format!("{text}\n\n{environment}")
+            self.environment.as_str()
+        };
+        if text.is_empty() {
+            env.to_owned()
+        } else {
+            format!("{text}\n\n{env}")
         }
     }
+}
+
+fn push_diagnostic(diagnostics: &Mutex<DiagnosticLog>, entry: String) -> String {
+    let mut log = diagnostics.lock().unwrap();
+    log.push(entry);
+    log.format()
+}
+
+fn push_diagnostics(
+    diagnostics: &Mutex<DiagnosticLog>,
+    first: String,
+    extra: impl IntoIterator<Item = String>,
+) -> String {
+    let mut log = diagnostics.lock().unwrap();
+    log.push(first);
+    for entry in extra {
+        log.push(entry);
+    }
+    log.format()
 }
 
 struct PreviewCache {
@@ -649,21 +882,23 @@ fn open_document(
     active_revision: &AtomicI32,
     thumbnail_pool: &thumbnails::Pool,
     weak: &Weak<MainWindow>,
-    environment: &str,
-    log: &mut DiagnosticLog,
+    diagnostics: &Mutex<DiagnosticLog>,
     current_dir: &Mutex<Option<PathBuf>>,
     ofd_meta: &Mutex<Option<OfdExportMetadata>>,
     begin: Instant,
 ) -> Option<(Document, PathBuf)> {
-    match Document::open(&path) {
-        Ok(doc) => {
+    perf::log("open_job_received", &path.display().to_string());
+    match Document::open_timed(&path) {
+        Ok((doc, timings)) => {
             if let Ok(mut guard) = current_dir.lock() {
                 *guard = path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .map(Path::to_path_buf);
             }
+            let meta_t0 = Instant::now();
             let meta = doc.ofd_export_metadata();
+            let meta_ms = meta_t0.elapsed().as_secs_f64() * 1000.0;
             let stamped_pages: Vec<i32> = meta
                 .as_ref()
                 .map(|m| {
@@ -686,14 +921,26 @@ fn open_document(
             let ratios = doc.page_ratios();
             *revision = revision.wrapping_add(1);
             let current_rev = *revision;
+            perf::mark_open_started(current_rev, begin);
+            perf::log(
+                "doc_open_done",
+                &format!(
+                    "rev={current_rev} pages={count} open_io={:.1}ms pages_parse={:.1}ms meta={meta_ms:.1}ms total={}ms",
+                    timings.open_io_ms,
+                    timings.pages_parse_ms,
+                    begin.elapsed().as_millis()
+                ),
+            );
             active_revision.store(current_rev, Ordering::Relaxed);
             thumbnail_pool.discard_stale(current_rev);
 
-            log.push(format!(
-                "{name}\n打开 {count} 页：{} ms",
-                begin.elapsed().as_millis()
-            ));
-            let report = log.format(environment);
+            let report = push_diagnostic(
+                diagnostics,
+                format!(
+                    "{name}\n打开 {count} 页：{} ms",
+                    begin.elapsed().as_millis()
+                ),
+            );
             let _ = weak.upgrade_in_event_loop(move |window| {
                 window.invoke_document_opened(
                     current_rev,
@@ -724,8 +971,7 @@ fn open_document(
             Some((doc, path))
         }
         Err(error) => {
-            log.push(error.clone());
-            let report = log.format(environment);
+            let report = push_diagnostic(diagnostics, error.clone());
             let _ = weak.upgrade_in_event_loop(move |window| {
                 window.set_report(report.into());
                 window.set_status_error(true);
@@ -747,8 +993,7 @@ fn run_document_session(
     thumbnail_pool: &thumbnails::Pool,
     receiver: &Receiver<Job>,
     weak: &Weak<MainWindow>,
-    environment: &str,
-    log: &mut DiagnosticLog,
+    diagnostics: &Mutex<DiagnosticLog>,
     current_dir: &Mutex<Option<PathBuf>>,
     ofd_meta: &Mutex<Option<OfdExportMetadata>>,
 ) -> SessionEnd {
@@ -767,8 +1012,7 @@ fn run_document_session(
                     active_revision,
                     thumbnail_pool,
                     weak,
-                    environment,
-                    log,
+                    diagnostics,
                     current_dir,
                     ofd_meta,
                     begin,
@@ -784,26 +1028,25 @@ fn run_document_session(
                 };
                 // 高分辨率大图渲染产生较大临时字形/光栅缓冲，渲染完即刻归还空闲页。
                 memory::trim();
-                let error = match &page {
-                    Ok(pixels) => {
-                        log.push(format!(
-                            "预览第 {}/{} 页：{} ms，{}×{} px（可用 {}×{} px）",
-                            index + 1,
-                            doc.page_count(),
-                            begin.elapsed().as_millis(),
-                            pixels.width(),
-                            pixels.height(),
-                            size.width,
-                            size.height,
-                        ));
-                        String::new()
-                    }
-                    Err(error) => {
-                        log.push(error.clone());
-                        error.clone()
-                    }
+                let (report, error) = match &page {
+                    Ok(pixels) => (
+                        push_diagnostic(
+                            diagnostics,
+                            format!(
+                                "预览第 {}/{} 页：{} ms，{}×{} px（可用 {}×{} px）",
+                                index + 1,
+                                doc.page_count(),
+                                begin.elapsed().as_millis(),
+                                pixels.width(),
+                                pixels.height(),
+                                size.width,
+                                size.height,
+                            ),
+                        ),
+                        String::new(),
+                    ),
+                    Err(error) => (push_diagnostic(diagnostics, error.clone()), error.clone()),
                 };
-                let report = log.format(environment);
                 let _ = weak.upgrade_in_event_loop(move |window| {
                     window.set_report(report.into());
                     window.invoke_preview_ready(
@@ -820,7 +1063,7 @@ fn run_document_session(
                     if let Ok(dpi) = doc.thumbnail_dpi(index, edge) {
                         let source = match doc {
                             Document::Pdf(pdf) => thumbnails::Source::Pdf(Arc::clone(pdf)),
-                            Document::Ofd(ofd, _) => thumbnails::Source::Ofd(Arc::clone(ofd)),
+                            Document::Ofd(session) => thumbnails::Source::Ofd(Arc::clone(session)),
                         };
                         if thumbnail_pool
                             .send(thumbnails::Task {
@@ -867,11 +1110,7 @@ fn run_document_session(
                 };
                 // 导出阶段产生的 lopdf/ofdrw 临时对象树已释放，主动归还空闲堆页。
                 memory::trim();
-                log.push(status.clone());
-                for warning in warnings {
-                    log.push(warning);
-                }
-                let report = log.format(environment);
+                let report = push_diagnostics(diagnostics, status.clone(), warnings);
                 let _ = weak.upgrade_in_event_loop(move |window| {
                     window.set_report(report.into());
                     window.set_status_error(is_error);

@@ -48,8 +48,10 @@ pub fn save_pdf(
 
     // Fast path: extract, flatten any seals, and rotate only the selected OFD pages
     // before converting to PDF so large OFDs avoid converting unselected pages.
-    if let Document::Ofd(ofd, page_info) = doc {
-        if let Ok(subset) = crate::ofd_subset::extract_with_summary(ofd, page_info, pages) {
+    if let Document::Ofd(session) = doc {
+        if let Ok(subset) =
+            crate::ofd_subset::extract_with_summary(session.document(), session.pages(), pages)
+        {
             if subset.unflattened_stamps == 0 {
                 let pdf_bytes = subset
                     .document
@@ -305,10 +307,11 @@ pub fn save_ofd(
     pages: &[ExportPage],
 ) -> Result<OfdExportSummary, String> {
     check_destination(source, output)?;
-    let Document::Ofd(ofd, page_info) = doc else {
+    let Document::Ofd(session) = doc else {
         return Err("当前文档无法导出为 OFD".into());
     };
-    let subset = crate::ofd_subset::extract_with_summary(ofd, page_info, pages)?;
+    let subset =
+        crate::ofd_subset::extract_with_summary(session.document(), session.pages(), pages)?;
     let bytes = subset
         .document
         .to_bytes()

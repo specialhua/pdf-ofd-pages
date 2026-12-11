@@ -1,6 +1,6 @@
 # OFD 引擎与对标联动规范
 
-应用通过 Cargo 依赖 [specialhua/ofdrw-rs](https://github.com/specialhua/ofdrw-rs)（当前锁定 `963ea4d5ea81854e1570dcf01a936f01a14f22a9`，跟踪 `perf` 分支）。
+应用通过 Cargo 依赖 [specialhua/ofdrw-rs](https://github.com/specialhua/ofdrw-rs)（当前锁定 `86eea174a6b15604a70842346823bb9ed07eaf4e`，跟踪 `perf` 分支）。
 
 ## 职责边界
 

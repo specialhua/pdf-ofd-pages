@@ -523,6 +523,14 @@ impl Browser {
             state.pending.retain(|(rev, _), _| *rev == revision);
             state.thumbnail_times.clear();
             drop(state);
+            crate::perf::log(
+                "grid_opened",
+                &format!(
+                    "rev={revision} pages={} is_ofd={is_ofd} from_open={}ms",
+                    ratios.row_count(),
+                    crate::perf::since_open_ms(revision).unwrap_or(0)
+                ),
+            );
             if let Some(window) = view.window.upgrade() {
                 window.set_thumbnail_report("".into());
                 window.set_removed_visible(false);
@@ -766,6 +774,12 @@ impl Browser {
                         .cache
                         .insert(source_index, request.edge, image, loaded);
                     if loaded {
+                        crate::perf::log_first_tile_if_needed(
+                            revision,
+                            source_index,
+                            request.edge,
+                            elapsed,
+                        );
                         state.thumbnail_times.push_back(elapsed);
                         if state.thumbnail_times.len() > 24 {
                             state.thumbnail_times.pop_front();
@@ -1547,6 +1561,24 @@ impl Browser {
                         missing.push((source, 192));
                     }
                 }
+            }
+            if crate::perf::enabled()
+                && !thumbnails.is_empty()
+                && thumbnails.iter().all(|tile| tile.ready && !tile.failed)
+            {
+                let mut times: Vec<_> = state.thumbnail_times.iter().copied().collect();
+                times.sort_unstable();
+                let median = times.get(times.len() / 2).copied();
+                let sample_edge = thumbnails
+                    .first()
+                    .and_then(|t| state.cache.cached_edge((t.source_page - 1) as usize))
+                    .unwrap_or(0);
+                crate::perf::log_first_screen_if_needed(
+                    state.revision,
+                    thumbnails.len(),
+                    sample_edge,
+                    median,
+                );
             }
             // 在完成本次可见页回升后再淘汰 L1（并降级至 L2 压缩缓存），确保可见页不被误逐。
             state.cache.evict(&visible_sources, visible_range.len());

@@ -53,7 +53,7 @@ impl ViewportTracker {
 
 pub enum Source {
     Pdf(Arc<Pdf>),
-    Ofd(Arc<ofdrw::OfdDocument>),
+    Ofd(Arc<ofdrw::OfdRenderSession>),
 }
 
 pub struct Task {

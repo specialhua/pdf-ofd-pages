@@ -32,14 +32,24 @@ impl PreviewSize {
     }
 }
 
+pub struct OpenTimings {
+    pub open_io_ms: f64,
+    pub pages_parse_ms: f64,
+}
+
 pub enum Document {
     Pdf(Arc<Pdf>),
-    Ofd(Arc<ofdrw::OfdDocument>, Vec<ofdrw::PageInfo>),
+    Ofd(Arc<ofdrw::OfdRenderSession>),
 }
 
 impl Document {
     /// 按文件内容判断格式，不看扩展名；PDF 优先以只读 `memmap2` 映射打开，避免整文件常驻堆内存。
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_timed(path).map(|(doc, _)| doc)
+    }
+
+    pub fn open_timed(path: &Path) -> Result<(Self, OpenTimings), String> {
+        let t0 = std::time::Instant::now();
         let mut file = File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
         let mut header = [0u8; 4];
         let read_len = file
@@ -47,11 +57,19 @@ impl Document {
             .map_err(|e| format!("无法读取文件：{e}"))?;
         if read_len >= 2 && &header[..2] == b"PK" {
             drop(file);
-            let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
-            let doc =
-                ofdrw::OfdDocument::from_bytes(&data).map_err(|e| format!("无法打开 OFD：{e}"))?;
-            let pages = doc.pages().map_err(|e| format!("无法读取 OFD 页面：{e}"))?;
-            Ok(Self::Ofd(Arc::new(doc), pages))
+            let doc = ofdrw::OfdDocument::open(path).map_err(|e| format!("无法打开 OFD：{e}"))?;
+            let open_io_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_pages = std::time::Instant::now();
+            let session = ofdrw::OfdRenderSession::new(Arc::new(doc))
+                .map_err(|e| format!("无法读取 OFD 页面：{e}"))?;
+            let pages_parse_ms = t_pages.elapsed().as_secs_f64() * 1000.0;
+            Ok((
+                Self::Ofd(Arc::new(session)),
+                OpenTimings {
+                    open_io_ms,
+                    pages_parse_ms,
+                },
+            ))
         } else {
             // SAFETY: 映射对象仅作只读访问；空文件或不支持 mmap 的文件系统自动回退为整文件读取。
             let pdf = if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
@@ -61,22 +79,34 @@ impl Document {
                 let data = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
                 Pdf::new(data)
             };
-            pdf.map(|pdf| Self::Pdf(Arc::new(pdf)))
-                .map_err(|e| format!("无法打开 PDF：{e:?}"))
+            let pdf = pdf
+                .map(|pdf| Self::Pdf(Arc::new(pdf)))
+                .map_err(|e| format!("无法打开 PDF：{e:?}"))?;
+            let open_io_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Ok((
+                pdf,
+                OpenTimings {
+                    open_io_ms,
+                    pages_parse_ms: 0.0,
+                },
+            ))
         }
     }
 
     pub fn page_count(&self) -> usize {
         match self {
             Self::Pdf(pdf) => pdf.pages().len(),
-            Self::Ofd(_, pages) => pages.len(),
+            Self::Ofd(session) => session.pages().len(),
         }
     }
 
     pub fn ofd_export_metadata(&self) -> Option<crate::ofd_subset::OfdExportMetadata> {
         match self {
             Self::Pdf(_) => None,
-            Self::Ofd(ofd, pages) => Some(crate::ofd_subset::inspect(ofd, pages)),
+            Self::Ofd(session) => Some(crate::ofd_subset::inspect(
+                session.document(),
+                session.pages(),
+            )),
         }
     }
 
@@ -120,8 +150,9 @@ impl Document {
                 let (width, height) = page.render_dimensions();
                 (width as f64, height as f64, 72.0)
             }
-            Self::Ofd(_, pages) => {
-                let [_, _, width, height] = pages
+            Self::Ofd(session) => {
+                let [_, _, width, height] = session
+                    .pages()
                     .get(index)
                     .ok_or("页码超出范围")?
                     .physical_box
@@ -152,8 +183,11 @@ impl Document {
     pub fn pdf_for_extraction(&self) -> Result<lopdf::Document, String> {
         let result = match self {
             Self::Pdf(pdf) => lopdf::Document::load_mem(pdf.data().as_ref()),
-            Self::Ofd(doc, _) => {
-                let pdf = doc.to_pdf().map_err(|e| format!("OFD 转换失败：{e}"))?;
+            Self::Ofd(session) => {
+                let pdf = session
+                    .document()
+                    .to_pdf()
+                    .map_err(|e| format!("OFD 转换失败：{e}"))?;
                 lopdf::Document::load_mem(&pdf)
             }
         };
@@ -163,7 +197,7 @@ impl Document {
     pub fn render(&self, index: usize, dpi: f32) -> Result<PageImage, String> {
         match self {
             Self::Pdf(pdf) => render_pdf(pdf, index, dpi),
-            Self::Ofd(doc, _) => render_ofd(doc, index, dpi),
+            Self::Ofd(session) => render_ofd(session, index, dpi),
         }
     }
 
@@ -176,8 +210,23 @@ impl Document {
     ) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
         match self {
             Self::Pdf(pdf) => render_pdf_rgb8(pdf, index, dpi, cache),
-            Self::Ofd(doc, _) => render_ofd_rgb8(doc, index, dpi),
+            Self::Ofd(session) => render_ofd_rgb8(session, index, dpi),
         }
+    }
+
+    /// 供 `--bench` 拆解单页渲染本身与 RGBA→RGB8 转换各自耗时。
+    pub fn render_timed_split(
+        &self,
+        index: usize,
+        dpi: f32,
+    ) -> Result<(f64, f64, (u32, u32)), String> {
+        let t0 = std::time::Instant::now();
+        let page = self.render(index, dpi)?;
+        let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let rgb = rgba_slice_to_rgb8_buffer(&page.rgba, page.width, page.height);
+        let rgb8_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        Ok((render_ms, rgb8_ms, (rgb.width(), rgb.height())))
     }
 }
 
@@ -229,9 +278,13 @@ pub fn render_pdf_rgb8<'a>(
     ))
 }
 
-pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<PageImage, String> {
+pub fn render_ofd(
+    session: &ofdrw::OfdRenderSession,
+    index: usize,
+    dpi: f32,
+) -> Result<PageImage, String> {
     // 直接取白底像素，省掉 PNG 的压缩和解压。
-    let page = doc
+    let page = session
         .page_rgba(index, dpi.into())
         .map_err(|e| format!("OFD 渲染失败：{e}"))?;
     Ok(PageImage {
@@ -242,11 +295,11 @@ pub fn render_ofd(doc: &ofdrw::OfdDocument, index: usize, dpi: f32) -> Result<Pa
 }
 
 pub fn render_ofd_rgb8(
-    doc: &ofdrw::OfdDocument,
+    session: &ofdrw::OfdRenderSession,
     index: usize,
     dpi: f32,
 ) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
-    let page = doc
+    let page = session
         .page_rgba(index, dpi.into())
         .map_err(|e| format!("OFD 渲染失败：{e}"))?;
     Ok(rgba_slice_to_rgb8_buffer(
