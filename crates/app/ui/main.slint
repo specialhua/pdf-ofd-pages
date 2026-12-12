@@ -637,6 +637,133 @@ component PageTile inherits Rectangle {
     }
 }
 
+// 两种窗口使用同一套逻辑像素坐标，图片补绘不改变视口。
+component DetailLayer inherits Rectangle {
+    in property <int> detail-page;
+    in property <bool> removed-visible;
+    in property <image> preview-image;
+    in property <float> preview-aspect;
+    in property <length> detail-width;
+    in property <length> detail-height;
+    in-out property <float> detail-zoom: 1;
+    in-out property <length> pan-x;
+    in-out property <length> pan-y;
+    out property <length> fit-width: min(detail-width, detail-height * preview-aspect);
+    out property <length> fit-height: fit-width / preview-aspect;
+    callback zoom-step(float, length) -> float;
+    callback zoom-changed();
+    callback close-detail();
+
+    pure function zoom-offset(offset: length, cursor: length, fit: length, viewport: length, next: float) -> length {
+        let limit = min(fit * (next - 1), abs(fit * next - viewport)) / 2;
+        return clamp(cursor - (cursor - offset) * next / root.detail-zoom, -limit, limit);
+    }
+    background: #101318da;
+    clip: true;
+    paper := Rectangle {
+        width: root.fit-width * root.detail-zoom;
+        height: root.fit-height * root.detail-zoom;
+        x: (parent.width - self.width) / 2 + root.pan-x;
+        y: (parent.height - self.height) / 2 + root.pan-y;
+        background: white;
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.preview-image;
+            image-fit: contain;
+            image-rendering: smooth;
+        }
+    }
+    if root.detail-zoom == 1 && (root.height - paper.height) >= 42px: Text {
+        y: parent.height - 23px;
+        height: 22px;
+        width: parent.width;
+        horizontal-alignment: center;
+        color: #ffffff;
+        font-size: 12px;
+        text: (root.removed-visible ? "原第 " : "第 ") + root.detail-page + " 页    ·    滚轮缩放    ·    空格/鼠标中键退出";
+    }
+    TouchArea {
+        property <bool> on-page: self.mouse-x >= paper.x && self.mouse-x <= paper.x + paper.width
+            && self.mouse-y >= paper.y && self.mouse-y <= paper.y + paper.height;
+        property <bool> started-inside;
+        property <length> start-x;
+        property <length> start-y;
+        property <length> limit-x: max(0px, (paper.width - root.detail-width) / 2);
+        property <length> limit-y: max(0px, (paper.height - root.detail-height) / 2);
+        mouse-cursor: (self.limit-x == 0px && self.limit-y == 0px) || !self.on-page ? MouseCursor.default
+            : self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        scroll-event(ev) => {
+            if self.on-page && !self.pressed {
+                let next = root.zoom-step(root.detail-zoom, ev.delta-y);
+                if next != root.detail-zoom {
+                    root.pan-x = root.zoom-offset(root.pan-x, self.mouse-x - self.width / 2, root.fit-width, root.detail-width, next);
+                    root.pan-y = root.zoom-offset(root.pan-y, self.mouse-y - self.height / 2, root.fit-height, root.detail-height, next);
+                    root.detail-zoom = next;
+                    root.zoom-changed();
+                }
+            }
+            accept
+        }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                self.started-inside = self.on-page;
+                self.start-x = root.pan-x;
+                self.start-y = root.pan-y;
+            }
+        }
+        moved => {
+            if self.pressed && self.started-inside {
+                if self.limit-x > 0px { root.pan-x = clamp(self.start-x + self.mouse-x - self.pressed-x, -self.limit-x, self.limit-x); }
+                if self.limit-y > 0px { root.pan-y = clamp(self.start-y + self.mouse-y - self.pressed-y, -self.limit-y, self.limit-y); }
+            }
+        }
+        clicked => {
+            if !self.started-inside && !self.on-page { root.close-detail(); }
+        }
+    }
+}
+
+export component DetailWindow inherits Window {
+    title: "精确预览";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    in property <float> coverage;
+    in property <image> preview-image <=> content.preview-image;
+    in property <float> preview-aspect <=> content.preview-aspect;
+    in property <int> detail-page <=> content.detail-page;
+    in property <bool> removed-visible <=> content.removed-visible;
+    out property <float> detail-zoom: content.detail-zoom;
+    out property <length> fit-width: content.fit-width;
+    out property <length> fit-height: content.fit-height;
+    callback zoom-step <=> content.zoom-step;
+    callback zoom-changed <=> content.zoom-changed;
+    callback close-detail <=> content.close-detail;
+    content := DetailLayer {
+        width: root.width;
+        height: root.height;
+        detail-width: max(1px, root.width * root.coverage);
+        detail-height: max(1px, root.height * root.coverage);
+    }
+}
+
+// 只绘制提示，不拦截缩略图的鼠标事件。
+component PreviewHint inherits Rectangle {
+    in property <length> available;
+    width: hint.preferred-width + 24px;
+    height: 28px;
+    border-radius: self.height / 2;
+    background: #16191dcc;
+    hint := Text {
+        text: "Space(空格)/鼠标中键 放大预览";
+        color: #ffffff;
+        font-size: clamp(root.available / 17, 11px, 13px);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component ScreenPreview inherits Window {
     title: "页面预览";
     no-frame: true;
@@ -650,6 +777,12 @@ export component ScreenPreview inherits Window {
         image-fit: contain;
         image-rendering: smooth;
         source: root.page-image;
+    }
+    PreviewHint {
+        available: parent.width - 24px;
+        visible: self.width <= self.available && parent.height >= 80px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 12px;
     }
 }
 
@@ -720,6 +853,18 @@ export component MainWindow inherits Window {
     private property <length> tooltip-x: 0px;
     private property <length> tooltip-y: 0px;
 
+    in property <bool> detail-visible;
+    in property <int> detail-page;
+    in-out property <float> detail-zoom: 1;
+    in-out property <length> pan-x;
+    in-out property <length> pan-y;
+    out property <length> detail-width: max(1px, root.width - 24px);
+    out property <length> detail-height: max(1px, root.height - 48px);
+    out property <length> fit-width: min(detail-width, detail-height * preview-aspect);
+    out property <length> fit-height: fit-width / preview-aspect;
+    callback zoom-step(float, length) -> float;
+    callback zoom-changed();
+    callback close-detail();
     in property <bool> preview-visible;
     in property <image> preview-image;
     in property <float> preview-aspect: 0.707;
@@ -1803,11 +1948,34 @@ export component MainWindow inherits Window {
             image-rendering: smooth;
             source: root.preview-image;
         }
+        PreviewHint {
+            available: parent.width - 36px;
+            visible: self.width <= self.available && parent.height >= 80px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 18px;
+        }
+    }
+
+    if root.detail-visible: DetailLayer {
+        width: root.width;
+        height: root.height;
+        detail-width: root.detail-width;
+        detail-height: root.detail-height;
+        detail-page: root.detail-page;
+        removed-visible: root.removed-visible;
+        preview-image: root.preview-image;
+        preview-aspect: root.preview-aspect;
+        detail-zoom <=> root.detail-zoom;
+        pan-x <=> root.pan-x;
+        pan-y <=> root.pan-y;
+        zoom-step(old, delta) => { return root.zoom-step(old, delta); }
+        zoom-changed => { root.zoom-changed(); }
+        close-detail => { root.close-detail(); }
     }
 
     // 图标按钮悬停文字提示气泡（使用 100% 不透明底色 + 阴影，常驻窗口最顶层避免被白底缩略图透出或遮挡）
     Rectangle {
-        visible: root.tooltip-visible && root.tooltip-text != "" && !root.preview-visible;
+        visible: root.tooltip-visible && root.tooltip-text != "" && !root.preview-visible && !root.detail-visible;
         width: tip-label.preferred-width + 16px;
         height: 26px;
         x: clamp(root.tooltip-x - self.width / 2, 8px, root.width - self.width - 8px);

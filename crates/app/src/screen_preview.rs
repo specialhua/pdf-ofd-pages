@@ -1,7 +1,7 @@
-use crate::{document::PreviewSize, memory, ScreenPreview};
+use crate::{document::PreviewSize, memory, DetailWindow, ScreenPreview};
 use slint::winit_030::{
     winit::{
-        event::{ElementState, WindowEvent},
+        event::{ElementState, MouseButton, WindowEvent},
         keyboard::{Key, NamedKey},
         monitor::MonitorHandle,
     },
@@ -12,9 +12,74 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-const COVERAGE: f64 = 0.96;
+pub(crate) const COVERAGE: f64 = 0.96;
 /// 独立预览窗隐藏后若连续 3 秒未再悬停，则销毁窗口以释放第二份窗口缓冲 / GL 上下文。
 const IDLE_WINDOW_TTL: Duration = Duration::from_secs(3);
+
+fn monitor_at(
+    window: &slint::winit_030::winit::window::Window,
+    x: f64,
+    y: f64,
+) -> Option<MonitorHandle> {
+    let anchor_monitor = window.available_monitors().find(|monitor| {
+        let origin = monitor.position().cast::<f64>();
+        let size = monitor.size().cast::<f64>();
+        x >= origin.x && x < origin.x + size.width && y >= origin.y && y < origin.y + size.height
+    });
+    anchor_monitor
+        .or_else(|| window.current_monitor())
+        .or_else(|| window.available_monitors().next())
+}
+
+// 无边框窗覆盖指针所在显示器。不要改变主窗的尺寸、最大化状态或桌面空间。
+pub fn detail_window(main: &Window, x: f32, y: f32) -> Option<DetailWindow> {
+    let (monitor, positioned) = main.with_winit_window(|window| {
+        if window.fullscreen().is_some() {
+            return None;
+        }
+        if let Ok(origin) = window.inner_position() {
+            let scale = window.scale_factor();
+            let monitor = monitor_at(
+                window,
+                origin.x as f64 + x as f64 * scale,
+                origin.y as f64 + y as f64 * scale,
+            )?;
+            Some((monitor, true))
+        } else {
+            // Wayland 没有全局坐标，交给合成器处理无边框全屏。
+            Some((window.current_monitor()?, false))
+        }
+    })??;
+    let detail = DetailWindow::new().ok()?;
+    detail.set_coverage(COVERAGE as f32);
+    if positioned {
+        let origin = monitor.position();
+        detail
+            .window()
+            .set_position(slint::PhysicalPosition::new(origin.x, origin.y));
+    }
+    let size = monitor.size();
+    detail
+        .window()
+        .set_size(slint::PhysicalSize::new(size.width, size.height));
+    if !positioned {
+        detail.window().set_fullscreen(true);
+    }
+    Some(detail)
+}
+
+/// 两个窗口可能处于不同缩放比例的屏幕。经物理桌面坐标换算逻辑坐标。
+pub fn cursor_between(from: &Window, to: &Window, x: f32, y: f32) -> Option<(f32, f32)> {
+    let origin = from.with_winit_window(|w| w.inner_position().ok())??;
+    let target = to.with_winit_window(|w| w.inner_position().ok())??;
+    let convert = |v: f32, start: i32, end: i32| {
+        ((start - end) as f32 + v * from.scale_factor()) / to.scale_factor()
+    };
+    Some((
+        convert(x, origin.x, target.x),
+        convert(y, origin.y, target.y),
+    ))
+}
 
 pub struct Screen {
     monitor: MonitorHandle,
@@ -36,17 +101,7 @@ impl Screen {
             let global_x = |x| f64::from(origin.x) + f64::from(x) * scale;
             let x = global_x(x);
             let y = f64::from(origin.y) + f64::from(y) * scale;
-            let anchor_monitor = window.available_monitors().find(|monitor| {
-                let origin = monitor.position().cast::<f64>();
-                let size = monitor.size().cast::<f64>();
-                x >= origin.x
-                    && x < origin.x + size.width
-                    && y >= origin.y
-                    && y < origin.y + size.height
-            });
-            let monitor = anchor_monitor
-                .or_else(|| window.current_monitor())
-                .or_else(|| window.available_monitors().next())?;
+            let monitor = monitor_at(window, x, y)?;
             let monitor_size = monitor.size();
             let start = f64::from(monitor.position().x);
             let end = start + f64::from(monitor_size.width);
@@ -86,7 +141,13 @@ impl Screen {
     }
 }
 
-type DismissCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+pub enum PreviewAction {
+    Dismiss,
+    Space,
+    Middle,
+}
+
+type DismissCallback = Rc<RefCell<Option<Rc<dyn Fn(PreviewAction)>>>>;
 
 /// 短期复用独立预览窗口实例，隐藏后若超过 3 秒无再次悬停则自动销毁以释放第二份窗口缓冲。
 #[derive(Default)]
@@ -103,7 +164,7 @@ impl ScreenPreviewHost {
         &self,
         screen: Screen,
         image: Image,
-        dismiss: impl Fn() + 'static,
+        dismiss: impl Fn(PreviewAction) + 'static,
     ) -> Result<(), PlatformError> {
         let mut slot = self.window.borrow_mut();
         let created = slot.is_none();
@@ -112,8 +173,42 @@ impl ScreenPreviewHost {
             let dismiss_ref = Rc::clone(&self.dismiss);
             let focused_ref = Rc::clone(&self.focused);
             let window = preview.window();
+            let modified = Cell::new(false);
             let dismiss_on_input = Rc::clone(&dismiss_ref);
             window.on_winit_window_event(move |_, event| {
+                // 独立悬停窗可能持有键盘焦点。先释放回调借用，再切回主窗。
+                if let WindowEvent::ModifiersChanged(mods) = event {
+                    modified.set(!mods.state().is_empty());
+                }
+                if let WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } = event
+                {
+                    if !modified.get()
+                        && event.state.is_pressed()
+                        && event.logical_key == Key::Named(NamedKey::Space)
+                    {
+                        let action = dismiss_on_input.borrow().clone();
+                        if let Some(cb) = action.filter(|_| !event.repeat) {
+                            cb(PreviewAction::Space);
+                        }
+                        return EventResult::PreventDefault;
+                    }
+                }
+                if let WindowEvent::MouseInput {
+                    button: MouseButton::Middle,
+                    state,
+                    ..
+                } = event
+                {
+                    let action = dismiss_on_input.borrow().clone();
+                    if let Some(cb) = action.filter(|_| state.is_pressed()) {
+                        cb(PreviewAction::Middle);
+                    }
+                    return EventResult::PreventDefault;
+                }
                 let close = match event {
                     WindowEvent::CursorEntered { .. }
                     | WindowEvent::MouseWheel { .. }
@@ -135,7 +230,7 @@ impl ScreenPreviewHost {
                 };
                 if close {
                     if let Some(cb) = dismiss_on_input.borrow().as_ref() {
-                        cb();
+                        cb(PreviewAction::Dismiss);
                     }
                     EventResult::PreventDefault
                 } else {
@@ -144,7 +239,7 @@ impl ScreenPreviewHost {
             });
             window.on_close_requested(move || {
                 if let Some(cb) = dismiss_ref.borrow().as_ref() {
-                    cb();
+                    cb(PreviewAction::Dismiss);
                 }
                 slint::CloseRequestResponse::KeepWindowShown
             });
@@ -170,7 +265,7 @@ impl ScreenPreviewHost {
         window.set_position(slint::PhysicalPosition::new(x, y));
         window.set_size(size);
 
-        *self.dismiss.borrow_mut() = Some(Box::new(dismiss));
+        *self.dismiss.borrow_mut() = Some(Rc::new(dismiss));
         self.focused.set(false);
         self.visible.set(true);
         self.generation.set(self.generation.get().wrapping_add(1));
@@ -226,6 +321,13 @@ impl ScreenPreviewHost {
                 }
             });
         }
+    }
+
+    pub fn image(&self) -> Option<Image> {
+        self.window
+            .borrow()
+            .as_ref()
+            .map(|window| window.get_page_image())
     }
 
     pub fn is_visible(&self) -> bool {

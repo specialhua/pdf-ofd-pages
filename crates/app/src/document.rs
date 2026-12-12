@@ -32,6 +32,22 @@ impl PreviewSize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Hover,
+    Detail,
+}
+
+impl PreviewMode {
+    pub fn limits(self) -> (f64, f64) {
+        match self {
+            Self::Hover => (3_000_000.0, 2560.0),
+            Self::Detail if cfg!(feature = "desktop") => (9_000_000.0, 4096.0),
+            Self::Detail => (4_500_000.0, 2880.0),
+        }
+    }
+}
+
 pub struct OpenTimings {
     pub open_io_ms: f64,
     pub pages_parse_ms: f64,
@@ -122,12 +138,12 @@ impl Document {
                 width: edge,
                 height: edge,
             },
-            1200.0,
+            PreviewMode::Hover,
         )
     }
 
     pub fn preview_dpi(&self, index: usize, size: PreviewSize) -> Result<f32, String> {
-        self.fitted_dpi(index, size, 1200.0)
+        self.fitted_dpi(index, size, PreviewMode::Hover)
     }
 
     pub fn page_ratios(&self) -> Vec<f32> {
@@ -162,17 +178,23 @@ impl Document {
         })
     }
 
-    fn fitted_dpi(&self, index: usize, size: PreviewSize, max_dpi: f64) -> Result<f32, String> {
+    pub fn fitted_dpi(
+        &self,
+        index: usize,
+        size: PreviewSize,
+        mode: PreviewMode,
+    ) -> Result<f32, String> {
         let (width, height, units_per_inch) = self.page_size(index)?;
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return Err("页面尺寸无效".into());
         }
-        // 大窗口下最多渲染约 3 百万像素，避免悬停占用过多内存。
+        // 精确预览仍按整页渲染，限制像素总量和极长页的单边尺寸。
+        let (pixels, edge) = mode.limits();
         let scale = (f64::from(size.width) / width)
             .min(f64::from(size.height) / height)
-            .min((3_000_000.0 / (width * height)).sqrt())
-            .min(2560.0 / width.max(height))
-            .min(max_dpi / units_per_inch);
+            .min((pixels / (width * height)).sqrt())
+            .min(edge / width.max(height))
+            .min(1200.0 / units_per_inch);
         let dpi = scale * units_per_inch;
         if !dpi.is_finite() || dpi < 1.0 || width.min(height) * scale < 1.0 {
             return Err("页面尺寸超出预览渲染范围".into());

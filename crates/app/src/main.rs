@@ -22,7 +22,7 @@ mod thumb_codec;
 mod thumbnails;
 mod window_backend;
 
-use document::{Document, PreviewSize};
+use document::{Document, PreviewMode, PreviewSize};
 use hayro::RenderCache;
 use ofd_subset::OfdExportMetadata;
 use pages::{format_ranges, ExportPage, Rotation};
@@ -50,7 +50,7 @@ const REPO_URL: &str = "https://github.com/specialhua/pdf-ofd-pages";
 
 enum Job {
     Open(PathBuf),
-    Preview(i32, usize, PreviewSize, i32, Rotation),
+    Preview(i32, usize, PreviewSize, i32, Rotation, PreviewMode),
     Thumbnail(i32, usize, u32),
     Export(PathBuf, Vec<ExportPage>, ExportFormat),
 }
@@ -403,7 +403,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                         next_doc = Some(opened);
                     }
                 }
-                Job::Preview(request_revision, index, _size, hover_id, _rotation) => {
+                Job::Preview(request_revision, index, _size, hover_id, _rotation, _) => {
                     let error = "文档已切换".to_owned();
                     let report = push_diagnostic(&diagnostics, error.clone());
                     let _ = weak.upgrade_in_event_loop(move |window| {
@@ -1020,9 +1020,9 @@ fn run_document_session(
                     return SessionEnd::Switch(opened);
                 }
             }
-            Job::Preview(request_revision, index, size, hover_id, rotation) => {
+            Job::Preview(request_revision, index, size, hover_id, rotation, mode) => {
                 let page = if *revision == request_revision {
-                    preview(&mut previews, doc, index, size, rotation)
+                    preview(&mut previews, doc, index, size, rotation, mode)
                 } else {
                     Err("文档已切换".to_owned())
                 };
@@ -1128,6 +1128,7 @@ fn preview(
     index: usize,
     size: PreviewSize,
     rotation: Rotation,
+    mode: PreviewMode,
 ) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
     let fitted_size = if rotation.swaps_axes() {
         PreviewSize {
@@ -1137,14 +1138,16 @@ fn preview(
     } else {
         size
     };
-    let dpi = doc.preview_dpi(index, fitted_size)?;
+    let dpi = doc.fitted_dpi(index, fitted_size, mode)?;
     let key = (index, dpi.to_bits());
     let base = if let Some(buffer) = recent.get(key) {
         buffer
     } else {
         // 大图预览字形/轮廓体量大且跨页命中率低，使用局部 RenderCache 渲染完即刻释放。
         let buffer = doc.render_rgb8(index, dpi, &RenderCache::new())?;
-        recent.insert(key, buffer.clone());
+        if mode == PreviewMode::Hover {
+            recent.insert(key, buffer.clone());
+        }
         buffer
     };
     Ok(rotate_pixel_buffer(&base, rotation))

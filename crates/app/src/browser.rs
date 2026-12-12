@@ -5,17 +5,17 @@
 //! - L2（温区）：L1 淘汰时用 QOI 无损压缩成 RGB8 字节（零 GPU 纹理），翻回时毫秒级恢复，无需重渲。
 
 use crate::{
-    document::PreviewSize,
+    document::{PreviewMode, PreviewSize},
     grid::Grid,
     pages::{format_ranges, ExportPage, ExportScope, PageList, Rotation},
-    screen_preview::{Screen, ScreenPreviewHost},
+    screen_preview::{PreviewAction, Screen, ScreenPreviewHost},
     thumb_codec::CompressedRgb,
     thumbnails::{self, ViewportTracker},
 };
-use crate::{Job, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds};
+use crate::{DetailWindow, Job, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
     winit::{
-        event::{ElementState, WindowEvent},
+        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         keyboard::{Key, ModifiersState, NamedKey},
     },
     EventResult, WinitWindowAccessor,
@@ -458,6 +458,15 @@ pub struct Browser {
     state: RefCell<State>,
     tiles: Rc<VecModel<Thumbnail>>,
     removed: Rc<VecModel<RemovedPage>>,
+    pointer_target: Cell<Option<Anchor>>,
+    space_consumed: Cell<bool>,
+    middle_consumed: Cell<bool>,
+    detail_cursor: Cell<Option<(f32, f32)>>,
+    suppress_at: Cell<Option<(f32, f32)>>,
+    detail: Cell<Option<Anchor>>,
+    detail_window: RefCell<Option<DetailWindow>>,
+    detail_timer: Timer,
+    requested_edge: Cell<u32>,
     hovered: Cell<Option<Anchor>>,
     blocked_hover: Cell<Option<(HoverTarget, bool)>>,
     preview_id: Cell<i32>,
@@ -492,6 +501,15 @@ impl Browser {
             state: RefCell::default(),
             tiles,
             removed,
+            pointer_target: Cell::default(),
+            space_consumed: Cell::default(),
+            middle_consumed: Cell::default(),
+            detail_cursor: Cell::default(),
+            suppress_at: Cell::default(),
+            detail: Cell::default(),
+            detail_window: RefCell::default(),
+            detail_timer: Timer::default(),
+            requested_edge: Cell::default(),
             hovered: Cell::default(),
             blocked_hover: Cell::default(),
             preview_id: Cell::default(),
@@ -621,6 +639,11 @@ impl Browser {
 
         let view = Rc::clone(&browser);
         window.on_cancel_preview(move || view.cancel_preview());
+        let view = Rc::clone(&browser);
+        window.on_close_detail(move || view.close_detail());
+        let view = Rc::clone(&browser);
+        window.on_zoom_step(zoom_step);
+        window.on_zoom_changed(move || view.schedule_detail());
 
         let view = Rc::downgrade(&browser);
         window.window().on_winit_window_event(move |_, event| {
@@ -628,6 +651,44 @@ impl Browser {
                 return EventResult::Propagate;
             };
             match event {
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } if view.detail_key(
+                    &event.logical_key,
+                    event.state.is_pressed(),
+                    event.repeat,
+                ) =>
+                {
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::MouseInput {
+                    button: MouseButton::Middle,
+                    state,
+                    ..
+                } if view.detail_middle(*state) => {
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::MouseWheel { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Touch(_)
+                    if view.detail_window.borrow().is_some() =>
+                {
+                    return EventResult::PreventDefault
+                }
+                WindowEvent::CursorMoved { position, .. } if view.detail.get().is_some() => {
+                    if let Some(window) = view.window.upgrade() {
+                        let p = position.to_logical::<f32>(window.window().scale_factor() as f64);
+                        view.detail_cursor.set(Some((p.x, p.y)));
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    if view.detail_window.borrow().is_none() {
+                        view.detail_cursor.set(None);
+                    }
+                    view.suppress_at.set(None);
+                }
                 WindowEvent::DroppedFile(path) => {
                     view.dismiss_preview();
                     if let Some(window) = view.window.upgrade() {
@@ -751,11 +812,32 @@ impl Browser {
                 if current
                     && view.preview_id.get() == hover_id
                     && view
-                        .hovered
+                        .detail
                         .get()
+                        .or(view.hovered.get())
                         .is_some_and(|anchor| anchor.source_index == source_index as usize)
                 {
-                    view.present_preview(&window, image, error);
+                    if view.detail.get().is_some() {
+                        if error.is_empty() && image.size().width > 0 {
+                            if let Some(detail) = view.detail_window.borrow().as_ref() {
+                                detail.set_preview_image(image.clone());
+                            }
+                            window.set_preview_image(image);
+                        } else {
+                            window.set_status_error(true);
+                            view.requested_edge.set(0);
+                            window.set_status(if error.is_empty() {
+                                "页面预览失败".into()
+                            } else {
+                                error
+                            });
+                            if window.get_preview_image().size().width == 0 {
+                                view.close_detail();
+                            }
+                        }
+                    } else {
+                        view.present_preview(&window, image, error);
+                    }
                 }
                 view.request_preview(&window);
             }
@@ -1186,7 +1268,334 @@ impl Browser {
         self.refresh();
     }
 
+    // 按下与松开可能分属主窗和精确预览窗，只在按下时切换。
+    fn detail_middle(self: &Rc<Self>, state: ElementState) -> bool {
+        if state == ElementState::Released {
+            return self.middle_consumed.replace(false);
+        }
+        let handled = if self.detail.get().is_some() {
+            self.close_detail();
+            true
+        } else {
+            self.open_detail()
+        };
+        self.middle_consumed.set(handled);
+        handled
+    }
+
+    fn detail_key(self: &Rc<Self>, key: &Key, pressed: bool, repeat: bool) -> bool {
+        let space = *key == Key::Named(NamedKey::Space);
+        let active = self.detail.get().is_some();
+        if space && !pressed {
+            return self.space_consumed.replace(false) || active;
+        }
+        if repeat {
+            return active || (space && self.space_consumed.get());
+        }
+        if active {
+            if pressed
+                && ((space && self.modifiers.get().is_empty())
+                    || *key == Key::Named(NamedKey::Escape))
+            {
+                self.space_consumed.set(space);
+                self.close_detail();
+            }
+            return true;
+        }
+        if space && self.modifiers.get().is_empty() {
+            let opened = self.open_detail_from_space();
+            self.space_consumed.set(opened);
+            return opened;
+        }
+        false
+    }
+
+    fn open_detail_from_space(self: &Rc<Self>) -> bool {
+        !self
+            .window
+            .upgrade()
+            .is_some_and(|w| w.get_range_input_focused())
+            && self.open_detail()
+    }
+
+    fn open_detail(self: &Rc<Self>) -> bool {
+        let (Some(window), Some(anchor)) = (self.window.upgrade(), self.pointer_target.get())
+        else {
+            return false;
+        };
+        if window.get_busy()
+            || window.get_about_visible()
+            || window.get_ofd_confirm_visible()
+            || self.state.borrow().drag.is_some()
+        {
+            return false;
+        }
+        let mut state = self.state.borrow_mut();
+        let page = match anchor.target {
+            HoverTarget::Grid(slot)
+                if !window.get_removed_visible()
+                    && state.pages.entries.get(slot).is_some_and(|entry| {
+                        entry.source_index == anchor.source_index
+                            && entry.rotation == anchor.rotation
+                    }) =>
+            {
+                let Ok(position) = state.view.binary_search(&slot) else {
+                    return false;
+                };
+                position + 1
+            }
+            HoverTarget::Removed(source) if window.get_removed_visible() => source + 1,
+            _ => return false,
+        };
+        let ratio = state.ratio_for_source(anchor.source_index, anchor.rotation);
+        let image = if self.screen_preview.is_visible() {
+            self.screen_preview.image()
+        } else if window.get_preview_visible() {
+            Some(window.get_preview_image())
+        } else {
+            state
+                .cache
+                .get_for_display(anchor.source_index, anchor.rotation)
+                .and_then(|(_, img)| img)
+        };
+        drop(state);
+        self.cancel_preview();
+        self.detail.set(Some(anchor));
+        self.detail_cursor.set(Some((anchor.x, anchor.y)));
+        window.set_preview_image(image.unwrap_or_default());
+        window.set_preview_aspect(1.0 / ratio);
+        window.set_detail_page(page as i32);
+        window.set_detail_zoom(1.0);
+        window.set_pan_x(0.0);
+        window.set_pan_y(0.0);
+        let external = self.show_detail_window(&window, anchor);
+        window.set_detail_visible(!external);
+        self.render_detail();
+        true
+    }
+
+    fn show_detail_window(self: &Rc<Self>, main: &MainWindow, anchor: Anchor) -> bool {
+        let Some(detail) = crate::screen_preview::detail_window(main.window(), anchor.x, anchor.y)
+        else {
+            return false;
+        };
+        let id = self.preview_id.get();
+        let weak = Rc::downgrade(self);
+        let current = move || weak.upgrade().filter(|v| v.preview_id.get() == id);
+        detail.set_preview_image(main.get_preview_image());
+        detail.set_preview_aspect(main.get_preview_aspect());
+        detail.set_detail_page(main.get_detail_page());
+        detail.set_removed_visible(main.get_removed_visible());
+        detail.on_zoom_step(zoom_step);
+        let view = current.clone();
+        detail.on_zoom_changed(move || {
+            if let Some(view) = view() {
+                view.schedule_detail();
+            }
+        });
+        let view = current.clone();
+        detail.on_close_detail(move || {
+            if let Some(view) = view() {
+                view.close_detail();
+            }
+        });
+        let view = current.clone();
+        detail.window().on_close_requested(move || {
+            if let Some(view) = view() {
+                view.close_detail();
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+        let mut received_cursor = false;
+        let mut focused = false;
+        detail.window().on_winit_window_event(move |window, event| {
+            let Some(view) = current() else {
+                return EventResult::PreventDefault;
+            };
+            match event {
+                WindowEvent::MouseInput {
+                    button: MouseButton::Middle,
+                    state,
+                    ..
+                } => {
+                    view.detail_middle(*state);
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::ModifiersChanged(mods) => view.modifiers.set(mods.state()),
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } => {
+                    view.detail_key(&event.logical_key, event.state.is_pressed(), event.repeat);
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    received_cursor = true;
+                    let p = position.to_logical::<f32>(window.scale_factor() as f64);
+                    if let Some(main) = view.window.upgrade() {
+                        view.detail_cursor
+                            .set(crate::screen_preview::cursor_between(
+                                window,
+                                main.window(),
+                                p.x,
+                                p.y,
+                            ));
+                    }
+                }
+                // winit 的滚轮事件不含位置，新窗尚无 CursorMoved 时沿用触发空格的坐标。
+                WindowEvent::MouseWheel { delta, .. } if !received_cursor => {
+                    let scale = window.scale_factor();
+                    let size = window.size().to_logical(scale);
+                    let (x, y) = view
+                        .window
+                        .upgrade()
+                        .and_then(|main| {
+                            crate::screen_preview::cursor_between(
+                                main.window(),
+                                window,
+                                anchor.x,
+                                anchor.y,
+                            )
+                        })
+                        .unwrap_or((size.width / 2.0, size.height / 2.0));
+                    let delta_y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * 60.0,
+                        MouseScrollDelta::PixelDelta(p) => p.to_logical::<f32>(scale as f64).y,
+                    };
+                    window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                        position: slint::LogicalPosition::new(x, y),
+                        delta_x: 0.0,
+                        delta_y,
+                    });
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::CursorLeft { .. } => view.detail_cursor.set(None),
+                WindowEvent::Focused(active) => {
+                    if focused && !active {
+                        view.dismiss_if_inactive();
+                    }
+                    focused = *active;
+                }
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    view.schedule_detail();
+                }
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+        if let Err(error) = detail.show() {
+            eprintln!("无法打开精确预览窗：{error}");
+            return false;
+        }
+        detail.window().with_winit_window(|native| {
+            #[cfg(target_os = "windows")]
+            {
+                use slint::winit_030::winit::platform::windows::WindowExtWindows;
+                native.set_skip_taskbar(true);
+            }
+            native.focus_window();
+        });
+        self.detail_window.replace(Some(detail));
+        true
+    }
+
+    fn render_detail(&self) {
+        let (Some(window), Some(anchor)) = (self.window.upgrade(), self.detail.get()) else {
+            return;
+        };
+        let (current_zoom, width, height, scale) =
+            if let Some(detail) = self.detail_window.borrow().as_ref() {
+                (
+                    detail.get_detail_zoom(),
+                    detail.get_fit_width(),
+                    detail.get_fit_height(),
+                    detail.window().scale_factor(),
+                )
+            } else {
+                (
+                    window.get_detail_zoom(),
+                    window.get_fit_width(),
+                    window.get_fit_height(),
+                    window.window().scale_factor(),
+                )
+            };
+        // 部分窗口管理器异步分配首帧尺寸，等待 Resized 后再补绘。
+        if width <= 2.0 && height <= 2.0 {
+            return;
+        }
+        // 按档补绘，达到像素预算后更高倍率直接复用当前图像。
+        let zoom = [1.0, 1.5, 2.0, 3.0, 4.0]
+            .into_iter()
+            .find(|&level| level >= current_zoom)
+            .unwrap_or(4.0);
+        let size = PreviewSize::from_logical(width, height, scale * zoom);
+        let (pixels, edge) = PreviewMode::Detail.limits();
+        let capped = f64::from(size.width.max(size.height)) >= edge
+            || f64::from(size.width) * f64::from(size.height) >= pixels;
+        let edge = if capped {
+            u32::MAX
+        } else {
+            size.width.max(size.height)
+        };
+        // 新窗 show 后的初始 Resized 和缩放事件可能指向同一批像素。
+        if edge <= self.requested_edge.get() {
+            return;
+        }
+        self.requested_edge.set(edge);
+        self.preview_needed
+            .set(Some((anchor.source_index, size, anchor.rotation)));
+        self.request_preview(&window);
+    }
+
+    fn schedule_detail(self: &Rc<Self>) {
+        let view = Rc::downgrade(self);
+        self.detail_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(180),
+            move || {
+                if let Some(view) = view.upgrade() {
+                    view.render_detail();
+                }
+            },
+        );
+    }
+
+    fn close_detail(&self) {
+        if let Some(anchor) = self.detail.get() {
+            let cursor = self.detail_cursor.take();
+            self.cancel_preview();
+            self.suppress_at.set(cursor);
+            if let Some((x, y)) = cursor {
+                let [left, top, right, bottom] = anchor.paper;
+                if (left..=right).contains(&x) && (top..=bottom).contains(&y) {
+                    self.pointer_target.set(Some(Anchor { x, y, ..anchor }));
+                }
+            }
+        }
+    }
+
     fn hover(self: &Rc<Self>, anchor: Anchor, inside: bool) {
+        if self.detail.get().is_some() {
+            return;
+        }
+        if inside {
+            self.pointer_target.set(Some(anchor));
+            // 关闭后系统可能把静止指针重新送给另一张缩略图。
+            if self
+                .suppress_at
+                .take()
+                .is_some_and(|(x, y)| (anchor.x - x).abs() < 2.0 && (anchor.y - y).abs() < 2.0)
+            {
+                self.blocked_hover.set(Some((anchor.target, true)));
+            }
+        } else if self
+            .pointer_target
+            .get()
+            .is_some_and(|a| a.target == anchor.target)
+        {
+            self.pointer_target.set(None);
+        }
         if let Some((target, reentered)) = self.blocked_hover.get() {
             if anchor.target == target {
                 // 关闭独立预览时，系统会把静止的鼠标重新送入主窗。
@@ -1216,6 +1625,7 @@ impl Browser {
             return;
         }
         self.cancel_preview();
+        self.pointer_target.set(Some(anchor));
         self.hovered.set(Some(anchor));
         let view = Rc::downgrade(self);
         self.hover_timer
@@ -1227,6 +1637,30 @@ impl Browser {
     }
 
     fn cancel_preview(&self) {
+        self.suppress_at.set(None);
+        self.detail_timer.stop();
+        self.requested_edge.set(0);
+        let was_detail = self.detail.take().is_some();
+        let external = self.detail_window.take();
+        let was_external = external.is_some();
+        if let Some(detail) = external {
+            let main = self.window.clone();
+            detail.set_preview_image(Image::default());
+            // 退出当前事件回调后再销毁原生窗口，避免重入。
+            Timer::single_shot(Duration::ZERO, move || {
+                // 失焦关闭时不抢回其他应用的焦点。
+                let restore = detail.window().with_winit_window(|w| w.has_focus()) == Some(true);
+                let _ = detail.hide();
+                drop(detail);
+                if restore {
+                    if let Some(main) = main.upgrade() {
+                        main.window().with_winit_window(|w| w.focus_window());
+                    }
+                }
+                crate::memory::trim();
+            });
+        }
+        self.pointer_target.set(None);
         self.hover_timer.stop();
         self.dismiss_timer.stop();
         self.hovered.set(None);
@@ -1235,9 +1669,13 @@ impl Browser {
         self.preview_screen.borrow_mut().take();
         self.screen_preview.hide();
         if let Some(window) = self.window.upgrade() {
-            if window.get_preview_visible() {
+            if window.get_preview_visible() || was_detail {
+                window.set_detail_visible(false);
                 window.set_preview_visible(false);
                 window.set_preview_image(Image::default());
+                if was_detail && !was_external {
+                    crate::memory::trim();
+                }
             }
         }
     }
@@ -1251,7 +1689,9 @@ impl Browser {
                         if let Some(anchor) = view.hovered.get() {
                             view.blocked_hover.set(Some((anchor.target, false)));
                         }
+                        let target = view.pointer_target.get();
                         view.cancel_preview();
+                        view.pointer_target.set(target);
                     }
                 });
         }
@@ -1276,8 +1716,17 @@ impl Browser {
                 .upgrade()
                 .is_some_and(|main| focused(main.window()))
                 && !view.screen_preview.has_focus()
+                && !view
+                    .detail_window
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| focused(d.window()))
             {
-                view.dismiss_preview();
+                if view.detail.get().is_some() {
+                    view.close_detail();
+                } else {
+                    view.dismiss_preview();
+                }
             }
         });
     }
@@ -1362,6 +1811,11 @@ impl Browser {
                         size,
                         hover_id,
                         rotation,
+                        if self.detail.get().is_some() {
+                            PreviewMode::Detail
+                        } else {
+                            PreviewMode::Hover
+                        },
                     ))
                     .is_ok()
                 {
@@ -1399,14 +1853,31 @@ impl Browser {
         if let Some(screen) = screen {
             let view = Rc::downgrade(self);
             let hover_id = self.preview_id.get();
-            match self.screen_preview.show(screen, image.clone(), move || {
-                if let Some(view) = view
-                    .upgrade()
-                    .filter(|view| view.preview_id.get() == hover_id)
-                {
-                    view.dismiss_preview();
-                }
-            }) {
+            match self
+                .screen_preview
+                .show(screen, image.clone(), move |action| {
+                    if let Some(view) = view
+                        .upgrade()
+                        .filter(|view| view.preview_id.get() == hover_id)
+                    {
+                        let opened = match action {
+                            PreviewAction::Dismiss => {
+                                view.dismiss_preview();
+                                return;
+                            }
+                            PreviewAction::Space => {
+                                view.detail_key(&Key::Named(NamedKey::Space), true, false)
+                            }
+                            PreviewAction::Middle => view.detail_middle(ElementState::Pressed),
+                        };
+                        if opened && view.detail_window.borrow().is_none() {
+                            if let Some(main) = view.window.upgrade() {
+                                main.window()
+                                    .with_winit_window(|native| native.focus_window());
+                            }
+                        }
+                    }
+                }) {
                 Ok(()) => return,
                 Err(error) => eprintln!("无法打开独立预览：{error}"),
             }
@@ -1728,6 +2199,11 @@ fn drop_destination(from: usize, target: usize, after: bool, count: usize) -> us
     dest.min(count - 1)
 }
 
+// Slint winit 一行滚轮为 60 个逻辑像素，触控板使用连续增量。
+fn zoom_step(old: f32, delta: f32) -> f32 {
+    (old * 1.15_f32.powf(delta / 60.0)).clamp(1.0, 4.0)
+}
+
 fn thumbnail_edge(width: f32, height: f32, scale: f32) -> u32 {
     let logical_max = width.max(height);
     // 按卡片逻辑尺寸分级限制最大物理长边，避免高分屏 5 列网格把小卡片渲染到 1024px 浪费 3 倍像素与显存。
@@ -1761,23 +2237,23 @@ mod tests {
     use std::sync::mpsc::{channel, TryRecvError};
 
     fn test_window() -> (MainWindow, Rc<Cell<Duration>>) {
-        struct TestPlatform(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+        struct TestPlatform(Rc<Cell<Duration>>);
         impl Platform for TestPlatform {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(self.0.clone())
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
             }
             fn duration_since_start(&self) -> Duration {
-                self.1.get()
+                self.0.get()
             }
         }
-        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let clock = Rc::new(Cell::new(Duration::ZERO));
-        let context =
-            slint::platform::set_platform(Box::new(TestPlatform(adapter.clone(), clock.clone())));
+        let context = slint::platform::set_platform(Box::new(TestPlatform(clock.clone())));
         assert!(context.is_ok());
         let window = MainWindow::new().unwrap();
         window.show().unwrap();
-        adapter.set_size(slint::PhysicalSize::new(1100, 760));
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(1100, 760));
         (window, clock)
     }
 
@@ -1842,6 +2318,271 @@ mod tests {
     }
 
     #[test]
+    fn independent_detail_uses_display_size_for_both_orientations_and_rendering() {
+        let (main, _clock) = test_window();
+        let (sender, jobs) = channel();
+        let browser = Browser::connect(&main, sender);
+        main.invoke_document_opened(1, [0.5].into(), false);
+        main.set_page_count(1);
+        browser.refresh();
+        update_timers_and_animations();
+        main.invoke_hover_thumbnail(0, true, 80.0, 180.0, ThumbnailBounds::default());
+        let detail = DetailWindow::new().unwrap();
+        detail.set_coverage(crate::screen_preview::COVERAGE as f32);
+        detail.on_zoom_step(zoom_step);
+        detail.show().unwrap();
+        detail
+            .window()
+            .set_size(slint::PhysicalSize::new(1920, 1080));
+        detail.set_preview_aspect(0.7);
+        assert!((detail.get_fit_height() - 1036.8).abs() < 0.1);
+        detail.set_preview_aspect(2.0);
+        assert!((detail.get_fit_width() - 1843.2).abs() < 0.1);
+        assert!((detail.get_fit_height() - 921.6).abs() < 0.1);
+        browser.detail.set(browser.pointer_target.get());
+        browser.detail_window.replace(Some(detail.clone_strong()));
+        browser.render_detail();
+        let (size, id) = jobs
+            .try_iter()
+            .find_map(|job| match job {
+                Job::Preview(1, 0, size, id, _, PreviewMode::Detail) => Some((size, id)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            size,
+            PreviewSize {
+                width: 1844,
+                height: 922
+            }
+        );
+        let image = Image::from_rgb8(SharedPixelBuffer::new(160, 80));
+        main.invoke_preview_ready(1, 0, id, image, "".into());
+        assert_eq!(detail.get_preview_image().size().width, 160);
+        detail
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(1500.0, 540.0),
+                delta_x: 0.0,
+                delta_y: 60.0,
+            });
+        assert!((detail.get_detail_zoom() - 1.15).abs() < 0.001);
+        browser.close_detail();
+        update_timers_and_animations();
+        assert!(!detail.window().is_visible());
+        assert_eq!(main.window().size(), slint::PhysicalSize::new(1100, 760));
+    }
+
+    #[test]
+    fn middle_click_toggles_detail_without_selecting_or_reopening_on_release() {
+        let (window, clock) = test_window();
+        let (sender, jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 10].into(), false);
+        window.set_page_count(10);
+        browser.refresh();
+        update_timers_and_animations();
+        let middle = |state| browser.detail_middle(state);
+        assert!(!middle(ElementState::Pressed));
+        assert!(!middle(ElementState::Released));
+        let cursor = slint::LogicalPosition::new(80.0, 200.0);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: cursor });
+        update_timers_and_animations();
+        clock.set(HOVER_DELAY);
+        update_timers_and_animations();
+        let id = jobs
+            .try_iter()
+            .find_map(|job| match job {
+                Job::Preview(_, 0, _, id, _, PreviewMode::Hover) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let image = Image::from_rgb8(SharedPixelBuffer::new(200, 280));
+        window.invoke_preview_ready(1, 0, id, image, "".into());
+        assert!(window.get_preview_visible());
+        assert!(middle(ElementState::Pressed));
+        assert!(middle(ElementState::Released));
+        assert!(window.get_detail_visible());
+        assert!(!window.get_preview_visible());
+        assert_eq!(window.get_preview_image().size().width, 200);
+        assert!(middle(ElementState::Pressed));
+        assert!(middle(ElementState::Released));
+        assert!(!window.get_detail_visible());
+        let space = |pressed| browser.detail_key(&Key::Named(NamedKey::Space), pressed, false);
+        assert!(space(true) && space(false));
+        assert!(middle(ElementState::Pressed) && middle(ElementState::Released));
+        assert!(!window.get_detail_visible());
+        assert!(middle(ElementState::Pressed) && middle(ElementState::Released));
+        assert!(space(true) && space(false));
+        assert!(!window.get_detail_visible());
+        assert_eq!(window.get_selected_count(), 0);
+        assert_eq!(window.get_grid_scroll_top(), 0.0);
+    }
+
+    #[test]
+    fn detail_space_toggles_without_repeat_or_hover_rebound() {
+        let (window, clock) = test_window();
+        let (sender, jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 20].into(), false);
+        window.set_page_count(20);
+        browser.refresh();
+        update_timers_and_animations();
+        let space =
+            |pressed, repeat| browser.detail_key(&Key::Named(NamedKey::Space), pressed, repeat);
+        assert!(!space(true, false));
+        assert!(!space(true, true));
+        let cursor = slint::LogicalPosition::new(80.0, 200.0);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: cursor });
+        update_timers_and_animations();
+        browser.dismiss_preview();
+        update_timers_and_animations();
+        let anchor = browser.pointer_target.get().unwrap();
+        browser.modifiers.set(ModifiersState::CONTROL);
+        assert!(!space(true, false));
+        browser.modifiers.set(ModifiersState::empty());
+        assert!(space(true, false));
+        assert!(space(true, true));
+        assert!(space(false, false));
+        assert!(window.get_detail_visible());
+        assert!(space(true, false));
+        assert!(space(true, true));
+        assert!(space(false, false));
+        assert!(!window.get_detail_visible());
+        assert!(space(true, false));
+        assert!(space(false, false));
+        assert!(window.get_detail_visible());
+        browser.detail_cursor.set(Some((320.0, 200.0)));
+        assert!(browser.detail_key(&Key::Named(NamedKey::Escape), true, false));
+        assert!(!window.get_detail_visible());
+        let other = Anchor {
+            target: HoverTarget::Grid(1),
+            source_index: 1,
+            x: 320.0,
+            ..anchor
+        };
+        browser.hover(other, true);
+        clock.set(HOVER_DELAY * 2);
+        update_timers_and_animations();
+        assert!(browser.hovered.get().is_none());
+        assert!(space(true, false));
+        assert_eq!(window.get_detail_page(), 2);
+        let first_id = jobs
+            .try_iter()
+            .find_map(|job| match job {
+                Job::Preview(_, 0, _, id, _, PreviewMode::Detail) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        window.invoke_preview_ready(
+            1,
+            0,
+            first_id,
+            Image::from_rgb8(SharedPixelBuffer::new(20, 30)),
+            "".into(),
+        );
+        assert_eq!(window.get_preview_image().size().width, 0);
+        assert!(jobs
+            .try_iter()
+            .any(|job| matches!(job, Job::Preview(_, 1, _, _, _, PreviewMode::Detail))));
+    }
+
+    #[test]
+    fn detail_locks_landscape_page_zooms_at_pointer_and_ignores_late_results() {
+        let (window, clock) = test_window();
+        let (sender, jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [0.5; 30].into(), false);
+        window.set_page_count(30);
+        browser.refresh();
+        update_timers_and_animations();
+        let point = slint::LogicalPosition::new;
+        let move_to = |position| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position })
+        };
+        let wheel = |position, delta_y| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position,
+                    delta_x: 0.0,
+                    delta_y,
+                })
+        };
+        let cursor = point(80.0, 180.0);
+        move_to(cursor);
+        update_timers_and_animations();
+        assert!(browser.open_detail());
+        assert!(window.get_detail_visible());
+        assert!(window.get_fit_width() > 1050.0);
+        let next_detail = || {
+            jobs.try_iter().find_map(|job| match job {
+                Job::Preview(1, 0, size, id, Rotation::Deg0, PreviewMode::Detail) => {
+                    Some((size, id))
+                }
+                _ => None,
+            })
+        };
+        let (size, id) = next_detail().unwrap();
+        let image = || Image::from_rgb8(SharedPixelBuffer::new(160, 80));
+        window.invoke_preview_ready(1, 0, id, image(), "".into());
+        let focus = point(750.0, 480.0);
+        wheel(focus, 60.0);
+        update_timers_and_animations();
+        assert!((window.get_detail_zoom() - 1.15).abs() < 0.001);
+        assert!((window.get_pan_x() + 30.0).abs() < 0.01);
+        assert!((window.get_pan_y() + 15.0).abs() < 0.01);
+        wheel(focus, 2000.0);
+        assert_eq!(window.get_detail_zoom(), 4.0);
+        clock.set(Duration::from_millis(179));
+        update_timers_and_animations();
+        assert!(next_detail().is_none());
+        clock.set(Duration::from_millis(181));
+        update_timers_and_animations();
+        let (large, late) = next_detail().unwrap();
+        assert!(large.width > size.width);
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: focus,
+            button: PointerEventButton::Left,
+        });
+        move_to(point(800.0, 500.0));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: point(800.0, 500.0),
+                button: PointerEventButton::Left,
+            });
+        assert!((window.get_pan_x() + 550.0).abs() < 0.01);
+        wheel(point(800.0, 500.0), -2000.0);
+        assert_eq!(window.get_detail_zoom(), 1.0);
+        assert_eq!((window.get_pan_x(), window.get_pan_y()), (0.0, 0.0));
+        assert_eq!(window.get_grid_scroll_top(), 0.0);
+        assert!(window.get_detail_visible());
+        let outside = point(20.0, 40.0);
+        move_to(outside);
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: outside,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: outside,
+                button: PointerEventButton::Left,
+            });
+        assert!(!window.get_detail_visible());
+        window.invoke_preview_ready(1, 0, late, image(), "".into());
+        assert_eq!(window.get_preview_image().size().width, 0);
+        assert!(!window.get_preview_visible());
+    }
+
+    #[test]
     fn viewport_prioritizes_visible_pages_and_hover_cancels_stale_previews() {
         let (window, clock) = test_window();
         let (sender, requests) = channel();
@@ -1869,7 +2610,9 @@ mod tests {
         clock.set(HOVER_DELAY);
         update_timers_and_animations();
         assert!(!window.get_preview_visible());
-        let Ok(Job::Preview(1, 0, size, hover_id, Rotation::Deg0)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 0, size, hover_id, Rotation::Deg0, PreviewMode::Hover)) =
+            requests.try_recv()
+        else {
             panic!("悬停后应请求大图");
         };
         assert!(size.height > 600);
@@ -1912,7 +2655,9 @@ mod tests {
         clock.set(HOVER_DELAY * 3);
         update_timers_and_animations();
         assert!(!window.get_preview_visible());
-        let Ok(Job::Preview(1, 1, _, hover_id, Rotation::Deg0)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 1, _, hover_id, Rotation::Deg0, PreviewMode::Hover)) =
+            requests.try_recv()
+        else {
             panic!("换页后应请求新大图");
         };
 
@@ -2002,7 +2747,9 @@ mod tests {
         window.invoke_hover_thumbnail(0, true, 80.0, 200.0, ThumbnailBounds::default());
         clock.set(HOVER_DELAY);
         update_timers_and_animations();
-        let Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0)) = requests.try_recv() else {
+        let Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0, PreviewMode::Hover)) =
+            requests.try_recv()
+        else {
             panic!("还没有缩略图时应在后台请求大图");
         };
         assert!(!window.get_preview_visible());
@@ -2155,6 +2902,14 @@ mod tests {
         assert_eq!(window.get_thumbnails().row_data(1).unwrap().rotation, 90);
         assert!(window.get_export_summary().contains("1 页旋转"));
 
+        window.invoke_hover_thumbnail(1, true, 320.0, 200.0, ThumbnailBounds::default());
+        assert!(browser.open_detail());
+        assert_eq!(window.get_detail_page(), 2);
+        assert_eq!(browser.detail.get().unwrap().source_index, 3);
+        assert!((window.get_preview_aspect() - 1.5).abs() < 0.001);
+        browser.close_detail();
+        assert_eq!(window.get_selected_count(), 2);
+
         // 取消全部勾选后无可导出的所选页，筛选回落为整理后的全部页。
         window.invoke_select_all(false);
         assert_eq!(window.get_export_count(), 5);
@@ -2217,14 +2972,20 @@ mod tests {
         update_timers_and_animations();
 
         let hover_id = match requests.try_recv() {
-            Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0)) => hover_id,
+            Ok(Job::Preview(1, 0, _, hover_id, Rotation::Deg0, PreviewMode::Hover)) => hover_id,
             _ => panic!("expected preview job for removed source page 0"),
         };
         let image = Image::from_rgb8(slint::SharedPixelBuffer::new(400, 600));
         window.invoke_preview_ready(1, 0, hover_id, image, "".into());
         assert!(window.get_preview_visible());
 
-        // 离开悬停后隐藏预览。
+        // 从已移除面板的普通悬停直接进入精确预览，复用首帧且不关闭面板。
+        assert!(browser.open_detail());
+        assert!(!window.get_preview_visible());
+        assert_eq!(window.get_preview_image().size().width, 400);
+        assert_eq!(window.get_detail_page(), 1);
+        browser.close_detail();
+        assert!(window.get_removed_visible());
         window.invoke_hover_removed(
             1,
             false,
