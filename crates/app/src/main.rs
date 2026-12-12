@@ -637,10 +637,10 @@ fn connect(
     });
 
     let weak = window.as_weak();
-    window.on_repo_url_open_failed(move || {
+    window.on_repo_url_open_failed(move |url| {
         if let Some(window) = weak.upgrade() {
             window.set_status_error(true);
-            window.set_status("无法打开浏览器，请点击复制项目地址".into());
+            window.set_status(format!("无法打开浏览器，请手动访问 {url}").into());
         }
     });
 }

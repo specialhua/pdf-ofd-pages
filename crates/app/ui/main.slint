@@ -235,6 +235,51 @@ component ToolIcon inherits Rectangle {
     }
 }
 
+component RepositoryChip inherits Rectangle {
+    in property <string> label;
+    in property <string> tooltip;
+    callback clicked();
+    callback tip(bool, string, length, length);
+
+    height: 26px;
+    width: content.preferred-width;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: area.has-hover ? Palette.accent-background : Palette.border;
+    background: area.pressed ? Palette.accent-background.with-alpha(0.22)
+        : area.has-hover ? Palette.accent-background.with-alpha(0.10) : Palette.alternate-background;
+
+    content := HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        caption := Text {
+            text: root.label;
+            font-size: 12px;
+            color: area.has-hover ? Palette.accent-background : Palette.foreground;
+            vertical-alignment: center;
+        }
+        ToolIcon {
+            width: 12px;
+            height: 12px;
+            kind: "external-link";
+            stroke-color: caption.color;
+            opacity: area.has-hover ? 1 : 0.6;
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.tip(false, root.tooltip, 0px, 0px);
+            root.clicked();
+        }
+        changed has-hover => {
+            let pos = self.absolute-position;
+            root.tip(self.has-hover, root.tooltip, pos.x + self.width / 2, pos.y + self.height);
+        }
+    }
+}
+
 component IconButton inherits Rectangle {
     in property <string> icon;
     in property <string> tooltip;
@@ -721,7 +766,7 @@ export component MainWindow inherits Window {
     callback cancel-export-confirm();
     callback export-diagnostics();
     callback repo-url-copied();
-    callback repo-url-open-failed();
+    callback repo-url-open-failed(string);
     callback toggle-page(int);
     callback rotate-page(int, bool);
     callback remove-page(int);
@@ -753,6 +798,12 @@ export component MainWindow inherits Window {
     reset-thumbnail-scroll => { grid.content-y = 0px; }
     callback scroll-thumbnail-grid(length);
     scroll-thumbnail-grid(top) => { grid.content-y = -top; }
+
+    function open-repository(url: string) {
+        if !Platform.open-url(url) {
+            root.repo-url-open-failed(url);
+        }
+    }
 
     function set-tooltip(show: bool, text: string, x: length, y: length) {
         if show {
@@ -1609,9 +1660,7 @@ export component MainWindow inherits Window {
                                 mouse-cursor: pointer;
                                 clicked => {
                                     root.set-tooltip(false, "点击在浏览器中打开", 0px, 0px);
-                                    if !Platform.open-url(root.about-repo-url) {
-                                        root.repo-url-open-failed();
-                                    }
+                                    root.open-repository(root.about-repo-url);
                                 }
                                 changed has-hover => {
                                     let pos = self.absolute-position;
@@ -1627,9 +1676,7 @@ export component MainWindow inherits Window {
                             flat: true;
                             tooltip: "在浏览器中打开";
                             clicked => {
-                                if !Platform.open-url(root.about-repo-url) {
-                                    root.repo-url-open-failed();
-                                }
+                                root.open-repository(root.about-repo-url);
                             }
                             tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
                         }
@@ -1673,6 +1720,44 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+
+            VerticalLayout {
+                padding-left: 12px;
+                spacing: 8px;
+                for group in [
+                    { title: "技术栈", projects: [
+                        { name: "Rust", role: "应用开发语言", repo: "rust-lang/rust" },
+                        { name: "Slint", role: "跨平台 UI 框架", repo: "slint-ui/slint" },
+                    ] },
+                    { title: "核心依赖", projects: [
+                        { name: "hayro", role: "PDF 页面渲染", repo: "LaurenzV/hayro" },
+                        { name: "lopdf", role: "PDF 解析与编辑", repo: "J-F-Liu/lopdf" },
+                        { name: "ofdrw-rs", role: "OFD 解析与处理", repo: "specialhua/ofdrw-rs" },
+                    ] },
+                ]: HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    Text {
+                        width: 66px;
+                        text: group.title;
+                        font-size: 12px;
+                        opacity: 0.65;
+                        vertical-alignment: center;
+                    }
+                    for project in group.projects: RepositoryChip {
+                        label: project.name;
+                        tooltip: project.role + " · 打开 GitHub 仓库";
+                        clicked => { root.open-repository("https://github.com/" + project.repo); }
+                        tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Palette.border;
+                opacity: 0.45;
             }
 
             // 底部：Slint 署名徽标 + 关闭按钮
