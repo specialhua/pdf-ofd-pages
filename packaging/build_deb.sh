@@ -39,7 +39,7 @@ install -m 644 "packaging/$NAME.desktop" "$ROOT/usr/share/applications/"
 install -m 644 LICENSE NOTICE licenses/ofdrw-rs-NOTICE \
     licenses/LicenseRef-Slint-Royalty-free-2.0.md "$ROOT/usr/share/doc/$NAME/"
 install -m 644 assets/fonts/OFL.txt "$ROOT/usr/share/doc/$NAME/OFL-fonts.txt"
-for size in 16 24 48 128 256; do
+for size in 16 24 32 48 64 128 256 512 1024; do
     dir="$ROOT/usr/share/icons/hicolor/${size}x${size}/apps"
     install -d "$dir"
     install -m 644 "icons/pdf-ofd-pages-${size}.png" "$dir/$NAME.png"

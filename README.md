@@ -133,9 +133,13 @@ pdf-ofd-pages/
 ├── icons/                        # 各尺寸的应用图标
 │   ├── pdf-ofd-pages-16.png
 │   ├── pdf-ofd-pages-24.png
+│   ├── pdf-ofd-pages-32.png
 │   ├── pdf-ofd-pages-48.png
+│   ├── pdf-ofd-pages-64.png
 │   ├── pdf-ofd-pages-128.png
 │   ├── pdf-ofd-pages-256.png
+│   ├── pdf-ofd-pages-512.png
+│   ├── pdf-ofd-pages-1024.png
 │   └── pdf-ofd-pages.ico          # Windows 图标
 ├── licenses/                     # 随软件附带的第三方许可和署名
 │   ├── LicenseRef-Slint-Royalty-free-2.0.md

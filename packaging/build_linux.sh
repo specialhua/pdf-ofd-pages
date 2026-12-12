@@ -86,7 +86,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     install -m 644 LICENSE NOTICE licenses/ofdrw-rs-NOTICE \
         licenses/LicenseRef-Slint-Royalty-free-2.0.md "$DEB_ROOT/usr/share/doc/$NAME/"
     install -m 644 assets/fonts/OFL.txt "$DEB_ROOT/usr/share/doc/$NAME/OFL-fonts.txt"
-    for size in 16 24 48 128 256; do
+    for size in 16 24 32 48 64 128 256 512 1024; do
         dir="$DEB_ROOT/usr/share/icons/hicolor/${size}x${size}/apps"
         install -d "$dir"
         install -m 644 "icons/pdf-ofd-pages-${size}.png" "$dir/$NAME.png"
@@ -127,7 +127,7 @@ if [[ -n "$TOOL" ]]; then
     install -m 644 LICENSE NOTICE licenses/ofdrw-rs-NOTICE \
         licenses/LicenseRef-Slint-Royalty-free-2.0.md "$APPDIR/usr/share/doc/$NAME/"
     install -m 644 assets/fonts/OFL.txt "$APPDIR/usr/share/doc/$NAME/OFL-fonts.txt"
-    for size in 16 24 48 128 256; do
+    for size in 16 24 32 48 64 128 256 512 1024; do
         dir="$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps"
         install -d "$dir"
         install -m 644 "icons/pdf-ofd-pages-${size}.png" "$dir/$NAME.png"

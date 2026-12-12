@@ -1,6 +1,6 @@
 #!/bin/bash
 # 构建 macOS .app 应用包和 .dmg 安装镜像。
-# 仅使用 macOS 自带工具（sips、iconutil、codesign、hdiutil）。
+# 仅使用 macOS 自带工具（iconutil、codesign、hdiutil）。
 # 输出:
 #   dist/PDF与OFD页面整理.app
 #   dist/pdf-ofd-pages_<版本>_macos_<架构>.dmg
@@ -49,16 +49,10 @@ trap 'rm -rf "$WORK"' EXIT
 # 生成 .icns 应用图标
 ICONSET="$WORK/AppIcon.iconset"
 mkdir -p "$ICONSET"
-cp "icons/pdf-ofd-pages-16.png" "$ICONSET/icon_16x16.png"
-sips -z 32 32 "icons/pdf-ofd-pages-256.png" --out "$ICONSET/icon_16x16@2x.png" >/dev/null
-cp "$ICONSET/icon_16x16@2x.png" "$ICONSET/icon_32x32.png"
-sips -z 64 64 "icons/pdf-ofd-pages-256.png" --out "$ICONSET/icon_32x32@2x.png" >/dev/null
-cp "icons/pdf-ofd-pages-128.png" "$ICONSET/icon_128x128.png"
-cp "icons/pdf-ofd-pages-256.png" "$ICONSET/icon_128x128@2x.png"
-cp "icons/pdf-ofd-pages-256.png" "$ICONSET/icon_256x256.png"
-sips -z 512 512 "icons/pdf-ofd-pages-256.png" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
-cp "$ICONSET/icon_256x256@2x.png" "$ICONSET/icon_512x512.png"
-sips -z 1024 1024 "icons/pdf-ofd-pages-256.png" --out "$ICONSET/icon_512x512@2x.png" >/dev/null
+for size in 16 32 128 256 512; do
+    cp "icons/pdf-ofd-pages-${size}.png" "$ICONSET/icon_${size}x${size}.png"
+    cp "icons/pdf-ofd-pages-$((size * 2)).png" "$ICONSET/icon_${size}x${size}@2x.png"
+done
 
 # 组装 .app 目录结构
 mkdir -p \
