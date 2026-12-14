@@ -174,6 +174,10 @@ pdf-ofd-pages/
     └── windows.iss               # 定义 Windows 安装步骤和「打开方式」
 ```
 
+## 友情链接
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区
+
 ## 许可证
 
 应用源码采用 [Apache-2.0](LICENSE)，第三方依赖和随附资源的署名见 [NOTICE](NOTICE)。
