@@ -35,8 +35,8 @@
       <img src="docs/screenshots/大图预览.png" alt="悬停大图预览" width="100%" />
     </td>
     <td align="center" width="50%">
-      <strong>OFD 导出风险提示</strong><br />
-      <img src="docs/screenshots/ofd导出预警.png" alt="OFD 导出风险提示" width="100%" />
+      <strong>放大预览</strong><br />
+      <img src="docs/screenshots/支持放大预览.png" alt="放大预览" width="100%" />
     </td>
   </tr>
   <tr>
@@ -44,7 +44,10 @@
       <strong>已移除页面找回与预览</strong><br />
       <img src="docs/screenshots/删除页面预览.png" alt="已移除页面找回与预览" width="100%" />
     </td>
-    <td width="50%"></td>
+    <td align="center" width="50%">
+      <strong>OFD 导出风险提示</strong><br />
+      <img src="docs/screenshots/ofd导出预警.png" alt="OFD 导出风险提示" width="100%" />
+    </td>
   </tr>
 </table>
 
