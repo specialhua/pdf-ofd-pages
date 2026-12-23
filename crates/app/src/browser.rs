@@ -48,17 +48,14 @@ const L2_CACHE_PAGES: usize = 128;
 const L2_CACHE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
 const L2_CACHE_BYTES: usize = 10 * 1024 * 1024;
-#[cfg(feature = "desktop")]
 const SCROLL_IDLE: Duration = Duration::from_millis(70);
-#[cfg(not(feature = "desktop"))]
-const SCROLL_IDLE: Duration = Duration::from_millis(180);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 
 pub fn schedule_summary() -> String {
     let prefetch = if cfg!(feature = "desktop") {
-        "开启"
+        "上下各1行"
     } else {
-        "关闭"
+        "向下1行"
     };
     let edge_caps = if cfg!(feature = "desktop") {
         "576/768/896px"
@@ -444,6 +441,7 @@ struct TileRecord {
     ui_post_ms: u32,
     ui_apply_ms: u32,
     loaded: bool,
+    ofd_timings: Option<ofdrw::RenderTimings>,
 }
 
 impl TileRecord {
@@ -462,6 +460,7 @@ struct ThumbBatch {
     started_at: Instant,
     scroll_debounce_ms: u32,
     first_tile_ms: Option<u32>,
+    tracked_sources: HashSet<usize>,
     records: Vec<TileRecord>,
     qoi_demoted: usize,
     qoi_demote_dur: Duration,
@@ -477,6 +476,7 @@ impl ThumbBatch {
             started_at,
             scroll_debounce_ms,
             first_tile_ms: None,
+            tracked_sources: HashSet::new(),
             records: Vec::new(),
             qoi_demoted: 0,
             qoi_demote_dur: Duration::ZERO,
@@ -494,7 +494,6 @@ struct RefreshOutcome {
     window_height: u32,
     scale: f32,
     pending_count: usize,
-    ofd_timings: Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)>,
 }
 
 fn dur_ms_u32(d: Duration) -> u32 {
@@ -730,9 +729,7 @@ impl Browser {
             } else {
                 None
             };
-            let has_batch = state.active_batch.is_some();
             drop(state);
-            view.telemetry.set_active_batch(has_batch);
             crate::perf::log(
                 "grid_opened",
                 &format!(
@@ -1062,6 +1059,7 @@ impl Browser {
                         engine_dur,
                         rgb8_dur,
                         ui_post_ms,
+                        ofd_timings,
                     ) = match timing {
                         Some(t) => (
                             t.dpi,
@@ -1072,6 +1070,7 @@ impl Browser {
                             t.engine_dur,
                             t.rgb8_dur,
                             dur_ms_u32(ui_recv_at.saturating_duration_since(t.worker_done_at)),
+                            t.ofd_timings,
                         ),
                         None => (
                             0.0,
@@ -1082,6 +1081,7 @@ impl Browser {
                             Duration::from_millis(elapsed.max(0) as u64),
                             Duration::ZERO,
                             0,
+                            None,
                         ),
                     };
                     let wait_dispatch_ms = first_seen
@@ -1118,6 +1118,7 @@ impl Browser {
                         ui_post_ms,
                         ui_apply_ms: 0,
                         loaded,
+                        ofd_timings,
                     });
                     format_live_thumbnail_summary(&state.thumbnail_samples, request.edge)
                 } else {
@@ -1175,14 +1176,11 @@ impl Browser {
                 }
             };
             if let Some((batch, is_ofd, rev)) = flushed {
-                view.telemetry.set_active_batch(false);
-                let ofd_timings = outcome.ofd_timings.or_else(|| {
-                    is_ofd
-                        .then(|| view.telemetry.take_ofd_timings(rev))
-                        .flatten()
-                });
+                let ofd_stats = is_ofd
+                    .then(|| view.telemetry.ofd_session_stats(rev))
+                    .flatten();
                 let batch_id = batch.id;
-                let entry = format_thumb_batch(&batch, &outcome, is_ofd, ofd_timings);
+                let entry = format_thumb_batch(&batch, &outcome, is_ofd, ofd_stats);
                 let report = {
                     let mut log = view.diagnostics.lock().unwrap();
                     log.push_batch(batch_id, entry);
@@ -2265,7 +2263,6 @@ impl Browser {
                 window_height: 0,
                 scale: 1.0,
                 pending_count: 0,
-                ofd_timings: None,
             };
         };
         let now = Instant::now();
@@ -2408,11 +2405,19 @@ impl Browser {
             let (qoi_demoted, qoi_demote_dur) =
                 state.cache.evict(&visible_sources, visible_range.len());
 
-            if !missing.is_empty() && state.active_batch.is_none() {
-                // 新批次开始前若无并发缩略图线程，顺便清掉闲时预取遗留的 OFD 阶段计时，避免串批。
-                if state.is_ofd && self.telemetry.active_workers() == 0 {
-                    let _ = self.telemetry.take_ofd_timings(state.revision);
+            // 连续大幅滚动（例如快速滚 PDF）切离旧视口时，重置批次，避免把多屏串联成「40/15」。
+            if !missing.is_empty() {
+                let disjoint = state.active_batch.as_ref().is_some_and(|batch| {
+                    !batch.tracked_sources.is_empty()
+                        && batch
+                            .tracked_sources
+                            .is_disjoint(&visible_sources)
+                });
+                if disjoint {
+                    state.active_batch = None;
                 }
+            }
+            if !missing.is_empty() && state.active_batch.is_none() {
                 state.next_batch_id = state.next_batch_id.wrapping_add(1);
                 let batch_id = state.next_batch_id;
                 let (kind, started_at, debounce_ms) = match state.last_scroll_at.take() {
@@ -2428,38 +2433,30 @@ impl Browser {
                     None => (BatchKind::Viewport, now, 0),
                 };
                 state.active_batch = Some(ThumbBatch::new(batch_id, kind, started_at, debounce_ms));
-                self.telemetry.set_active_batch(true);
             } else if !self.scroll_timer.running() && missing.is_empty() {
                 state.last_scroll_at = None;
             }
             if let Some(batch) = state.active_batch.as_mut() {
+                if batch.tracked_sources.is_empty() {
+                    batch.tracked_sources = visible_sources.clone();
+                } else {
+                    batch.tracked_sources.extend(visible_sources.iter().copied());
+                }
                 batch.qoi_demoted += qoi_demoted;
                 batch.qoi_demote_dur += qoi_demote_dur;
                 batch.l2_promoted += l2_promoted;
                 batch.l2_decode_dur += l2_decode_dur;
             }
-            // 在派发预取任务之前先取出本屏 OFD 引擎阶段累计耗时，避免预取任务混入本屏数据。
-            let ofd_timings = if all_visible_ready
-                && state.is_ofd
-                && state.active_batch.is_some()
-            {
-                self.telemetry.take_ofd_timings(state.revision)
-            } else {
-                None
-            };
 
-            #[cfg(feature = "desktop")]
             let mut wanted_sources = visible_sources;
-            #[cfg(not(feature = "desktop"))]
-            let wanted_sources = visible_sources;
-            #[cfg(feature = "desktop")]
             let mut prefetch = Vec::new();
-            #[cfg(not(feature = "desktop"))]
-            let prefetch: Vec<(usize, u32)> = Vec::new();
-            #[cfg(feature = "desktop")]
             if !visible_range.is_empty() {
                 let next_end = (visible_range.end + columns).min(total);
-                let prev_start = visible_range.start.saturating_sub(columns);
+                let prev_start = if cfg!(feature = "desktop") {
+                    visible_range.start.saturating_sub(columns)
+                } else {
+                    visible_range.start
+                };
                 for slot in (visible_range.end..next_end).chain(prev_start..visible_range.start) {
                     let entry = state.view[slot];
                     let page = state.pages.entries[entry];
@@ -2499,11 +2496,17 @@ impl Browser {
                         state.pending.entry(key)
                     {
                         let enqueued_at = Instant::now();
-                        if self
-                            .worker
-                            .send(Job::Thumbnail(key.0, key.1, edge, enqueued_at))
-                            .is_err()
+                        let dispatched = match self
+                            .telemetry
+                            .try_dispatch_direct(key.0, key.1, edge, enqueued_at)
                         {
+                            Some(res) => res.is_ok(),
+                            None => self
+                                .worker
+                                .send(Job::Thumbnail(key.0, key.1, edge, enqueued_at))
+                                .is_ok(),
+                        };
+                        if !dispatched {
                             break;
                         }
                         slot.insert(ThumbnailRequest { edge, enqueued_at });
@@ -2524,7 +2527,6 @@ impl Browser {
                 window_height: win_size.height,
                 scale,
                 pending_count,
-                ofd_timings,
             };
             (
                 thumbnails,
@@ -2598,7 +2600,7 @@ fn format_thumb_batch(
     batch: &ThumbBatch,
     outcome: &RefreshOutcome,
     is_ofd: bool,
-    ofd_timings: Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)>,
+    ofd_stats: Option<ofdrw::RenderSessionStats>,
 ) -> String {
     let total = batch.records.len();
     let loaded_records: Vec<&TileRecord> = batch.records.iter().filter(|r| r.loaded).collect();
@@ -2684,17 +2686,55 @@ fn format_thumb_batch(
     }
 
     if is_ofd {
-        if let Some((t, stats)) = ofd_timings {
-            let sub_sum = t.fontdb_clone + t.embedded_fonts + t.parse_tree + t.rasterize;
+        let mut t = ofdrw::RenderTimings::default();
+        let mut counted_tiles = 0usize;
+        for r in &loaded_records {
+            if let Some(rt) = r.ofd_timings {
+                counted_tiles += 1;
+                t.hits += rt.hits;
+                t.misses += rt.misses;
+                t.bypasses += rt.bypasses;
+                t.fast_image_hits += rt.fast_image_hits;
+                t.svg_bytes = t.svg_bytes.saturating_add(rt.svg_bytes);
+                t.svg_build += rt.svg_build;
+                t.fontdb_clone += rt.fontdb_clone;
+                t.embedded_fonts += rt.embedded_fonts;
+                t.parse_tree += rt.parse_tree;
+                t.rasterize += rt.rasterize;
+            }
+        }
+        if counted_tiles > 0 {
+            let sub_sum =
+                t.svg_build + t.fontdb_clone + t.embedded_fonts + t.parse_tree + t.rasterize;
             let other_ms = (dur_ms_f64(engine_sum) - dur_ms_f64(sub_sum)).max(0.0);
-            let counted = t.hits + t.misses + t.bypasses;
-            let fallback_warn = if !loaded_records.is_empty() && stats.source_xml_parses == 0 {
-                " [⚠ 索引回退: source_xml_parses=0]"
+            let svg_avg_kb = t
+                .svg_bytes
+                .checked_div(counted_tiles.saturating_sub(t.fast_image_hits).max(1))
+                .unwrap_or(0) as f64
+                / 1024.0;
+            let fast_part = if t.fast_image_hits > 0 {
+                format!("，快图直渲 {} 张", t.fast_image_hits)
             } else {
-                ""
+                String::new()
+            };
+            let stats_part = match ofd_stats {
+                Some(stats) => {
+                    let fallback_warn = if !loaded_records.is_empty() && stats.source_xml_parses == 0
+                    {
+                        " [⚠ 索引回退: source_xml_parses=0]"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        " | 解析 pages={} xml={} pageRes={}{fallback_warn}",
+                        stats.pages_scans, stats.source_xml_parses, stats.page_res_parses
+                    )
+                }
+                None => String::new(),
             };
             lines.push(format!(
-                "  OFD 引擎阶段累计（{counted} 次）：svg/其它 {other_ms:.0} ms，fontdb克隆 {:.0} ms，内嵌字体 {:.0} ms，SVG建树 {:.0} ms，栅格化 {:.0} ms | 树缓存 hit={} miss={} bypass={} | 解析 pages={} xml={} pageRes={}{fallback_warn}",
+                "  OFD 引擎阶段累计（{counted_tiles} 页）：svg生成 {:.0} ms（均 {svg_avg_kb:.1} KB），fontdb克隆 {:.0} ms，内嵌字体 {:.0} ms，SVG建树 {:.0} ms，栅格化 {:.0} ms，其它 {other_ms:.0} ms{fast_part} | 树缓存 hit={} miss={} bypass={}{stats_part}",
+                dur_ms_f64(t.svg_build),
                 dur_ms_f64(t.fontdb_clone),
                 dur_ms_f64(t.embedded_fonts),
                 dur_ms_f64(t.parse_tree),
@@ -2702,9 +2742,6 @@ fn format_thumb_batch(
                 t.hits,
                 t.misses,
                 t.bypasses,
-                stats.pages_scans,
-                stats.source_xml_parses,
-                stats.page_res_parses,
             ));
         }
     }
@@ -3642,6 +3679,7 @@ mod tests {
                 worker_done_at: Instant::now(),
                 engine_dur: Duration::from_millis(120 + index as u64 * 30),
                 rgb8_dur: Duration::from_millis(2),
+                ofd_timings: None,
             });
             window.invoke_thumbnail_ready(1, index as i32, img.clone(), true, 122 + index as i32 * 30);
         }

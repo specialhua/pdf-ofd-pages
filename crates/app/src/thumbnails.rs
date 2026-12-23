@@ -9,7 +9,7 @@ use hayro::RenderCache;
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer, Weak};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+    atomic::{AtomicI32, Ordering},
     Arc, Condvar, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -20,9 +20,14 @@ const IDLE_CACHE_TTL: Duration = Duration::from_secs(2);
 pub fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("PDF_OFD_WORKERS") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n.clamp(1, 8);
+            }
+        }
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        if cfg!(feature = "desktop") {
-            // 收敛至 2~4 线程：在内存带宽接近饱和前截断，并发渲染内存尖峰减半且不抢占 UI 线程。
+        if cfg!(feature = "desktop") || cores >= 6 {
+            // 桌面版与多核（≥6 核，如 8 核麒麟 990 / 飞腾）UOS 均收敛至 2~4 线程；低核设备保持 1~2 线程。
             cores.saturating_sub(1).clamp(2, 4)
         } else {
             cores.saturating_sub(1).clamp(1, 2)
@@ -64,47 +69,60 @@ pub struct TileTiming {
     pub worker_done_at: Instant,
     pub engine_dur: Duration,
     pub rgb8_dur: Duration,
+    pub ofd_timings: Option<ofdrw::RenderTimings>,
 }
 
-/// 缩略图工作线程、预览线程与主线程之间共享的轻量遥测状态。
+/// 缩略图工作线程、预览线程与主线程之间共享的轻量遥测与直连派发状态。
 #[derive(Default)]
 pub struct ThumbTelemetry {
     timings: Mutex<HashMap<(i32, usize), TileTiming>>,
-    ofd_session: Mutex<Option<(i32, Arc<ofdrw::OfdRenderSession>)>>,
-    active_workers: AtomicUsize,
-    active_batch: AtomicBool,
-}
-
-struct WorkerActiveGuard<'a>(&'a AtomicUsize);
-
-impl Drop for WorkerActiveGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
+    active_doc: Mutex<Option<(i32, Source, Pool)>>,
 }
 
 impl ThumbTelemetry {
-    pub fn set_ofd_session(&self, revision: i32, session: Option<Arc<ofdrw::OfdRenderSession>>) {
-        if let Ok(mut guard) = self.ofd_session.lock() {
-            *guard = session.map(|s| (revision, s));
+    pub fn set_active_document(&self, revision: i32, source: Source, pool: Pool) {
+        if let Ok(mut guard) = self.active_doc.lock() {
+            *guard = Some((revision, source, pool));
         }
     }
 
-    pub fn take_ofd_timings(
+    /// 主线程直接向缩略图线程池投递任务，绕开单线程文档主循环（悬停预览/导出不再阻塞缩略图入队）。
+    /// 返回 `None` 表示未绑定直连文档（例如单元测试环境），调用方可回退到 `Job::Thumbnail`。
+    pub fn try_dispatch_direct(
         &self,
         revision: i32,
-    ) -> Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)> {
-        let session = {
-            let guard = self.ofd_session.lock().ok()?;
-            let (rev, session) = guard.as_ref()?;
+        index: usize,
+        edge: u32,
+        enqueued_at: Instant,
+    ) -> Option<Result<(), ()>> {
+        let (source, pool) = {
+            let guard = self.active_doc.lock().ok()?;
+            let (rev, source, pool) = guard.as_ref()?;
             if *rev != revision {
                 return None;
             }
-            Arc::clone(session)
+            (source.clone_handle(), pool.clone())
         };
-        let timings = session.take_render_timings()?;
-        let stats = session.stats();
-        Some((timings, stats))
+        let dpi = source.thumbnail_dpi(index, edge).ok()?;
+        Some(pool.send(Task {
+            revision,
+            index,
+            source,
+            dpi,
+            enqueued_at,
+        }))
+    }
+
+    pub fn ofd_session_stats(&self, revision: i32) -> Option<ofdrw::RenderSessionStats> {
+        let guard = self.active_doc.lock().ok()?;
+        let (rev, source, _) = guard.as_ref()?;
+        if *rev != revision {
+            return None;
+        }
+        match source {
+            Source::Ofd(session) => Some(session.stats()),
+            Source::Pdf(_) => None,
+        }
     }
 
     pub fn record_tile_timing(&self, timing: TileTiming) {
@@ -125,28 +143,28 @@ impl ThumbTelemetry {
             guard.retain(|&(rev, _), _| rev == active_revision);
         }
     }
-
-    fn enter_worker(&self) -> WorkerActiveGuard<'_> {
-        self.active_workers.fetch_add(1, Ordering::Relaxed);
-        WorkerActiveGuard(&self.active_workers)
-    }
-
-    pub fn active_workers(&self) -> usize {
-        self.active_workers.load(Ordering::Relaxed)
-    }
-
-    pub fn set_active_batch(&self, active: bool) {
-        self.active_batch.store(active, Ordering::Relaxed);
-    }
-
-    pub fn has_active_batch(&self) -> bool {
-        self.active_batch.load(Ordering::Relaxed)
-    }
 }
 
 pub enum Source {
     Pdf(Arc<Pdf>),
     Ofd(Arc<ofdrw::OfdRenderSession>),
+}
+
+impl Source {
+    fn clone_handle(&self) -> Self {
+        match self {
+            Self::Pdf(pdf) => Self::Pdf(Arc::clone(pdf)),
+            Self::Ofd(session) => Self::Ofd(Arc::clone(session)),
+        }
+    }
+
+    fn thumbnail_dpi(&self, index: usize, edge: u32) -> Result<f32, String> {
+        let doc = match self {
+            Self::Pdf(pdf) => document::Document::Pdf(Arc::clone(pdf)),
+            Self::Ofd(session) => document::Document::Ofd(Arc::clone(session)),
+        };
+        doc.thumbnail_dpi(index, edge)
+    }
 }
 
 pub struct Task {
@@ -237,7 +255,6 @@ fn run_pdf_batch(
         let still_current = active_revision.load(Ordering::Relaxed) == current.revision;
         let still_wanted = still_current && viewport.is_wanted(current.revision, current.index);
         let rendered = if still_wanted {
-            let _guard = telemetry.enter_worker();
             if uses >= RENDER_CACHE_RESET_INTERVAL {
                 cache = RenderCache::new();
                 uses = 0;
@@ -267,6 +284,7 @@ fn run_pdf_batch(
             worker_done_at: done_at,
             engine_dur,
             rgb8_dur,
+            ofd_timings: None,
         });
         complete(
             window,
@@ -342,20 +360,19 @@ pub fn start(
                         let still_wanted =
                             still_current && viewport.is_wanted(task.revision, task.index);
                         let rendered = if still_wanted {
-                            let _guard = telemetry.enter_worker();
-                            document::render_ofd_rgb8_timed(doc, task.index, task.dpi).ok()
+                            document::render_ofd_rgb8_profiled(doc, task.index, task.dpi).ok()
                         } else {
                             None
                         };
                         let done_at = Instant::now();
-                        let (buffer, engine_dur, rgb8_dur, pixel_width, pixel_height) =
+                        let (buffer, engine_dur, rgb8_dur, pixel_width, pixel_height, ofd_timings) =
                             match rendered {
-                                Some(r) => {
+                                Some((r, timings)) => {
                                     let w = r.buffer.width();
                                     let h = r.buffer.height();
-                                    (Some(r.buffer), r.engine_dur, r.rgb8_dur, w, h)
+                                    (Some(r.buffer), r.engine_dur, r.rgb8_dur, w, h, Some(timings))
                                 }
-                                None => (None, Duration::ZERO, Duration::ZERO, 0, 0),
+                                None => (None, Duration::ZERO, Duration::ZERO, 0, 0, None),
                             };
                         telemetry.record_tile_timing(TileTiming {
                             revision: task.revision,
@@ -368,6 +385,7 @@ pub fn start(
                             worker_done_at: done_at,
                             engine_dur,
                             rgb8_dur,
+                            ofd_timings,
                         });
                         complete(
                             &window,

@@ -133,9 +133,9 @@ fn print_render_timings(doc: &Document, stage: &str) {
         if let Some(t) = session.take_render_timings() {
             let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
             println!(
-                "  {stage}_worker_sum_ms: fontdb_clone={:.2} embedded_fonts={:.2} tree_from_str={:.2} resvg_render={:.2} | cache hits={} misses={} bypasses={}",
-                ms(t.fontdb_clone), ms(t.embedded_fonts), ms(t.parse_tree), ms(t.rasterize),
-                t.hits, t.misses, t.bypasses,
+                "  {stage}_worker_sum_ms: svg_build={:.2} fontdb_clone={:.2} embedded_fonts={:.2} tree_from_str={:.2} resvg_render={:.2} | cache hits={} misses={} bypasses={} fast_img={} svg_kb={:.1}",
+                ms(t.svg_build), ms(t.fontdb_clone), ms(t.embedded_fonts), ms(t.parse_tree), ms(t.rasterize),
+                t.hits, t.misses, t.bypasses, t.fast_image_hits, t.svg_bytes as f64 / 1024.0,
             );
         }
     }
@@ -906,12 +906,11 @@ fn open_document(
             let ratios = doc.page_ratios();
             *revision = revision.wrapping_add(1);
             let current_rev = *revision;
-            if let Document::Ofd(session) = &doc {
-                session.enable_render_timing();
-                telemetry.set_ofd_session(current_rev, Some(Arc::clone(session)));
-            } else {
-                telemetry.set_ofd_session(current_rev, None);
-            }
+            let thumb_source = match &doc {
+                Document::Pdf(pdf) => thumbnails::Source::Pdf(Arc::clone(pdf)),
+                Document::Ofd(session) => thumbnails::Source::Ofd(Arc::clone(session)),
+            };
+            telemetry.set_active_document(current_rev, thumb_source, thumbnail_pool.clone());
             telemetry.discard_stale(current_rev);
             perf::mark_open_started(current_rev, begin);
             perf::log(
@@ -1048,7 +1047,7 @@ fn run_document_session(
             }
             Job::Preview(request_revision, index, size, hover_id, rotation, mode) => {
                 let page = if *revision == request_revision {
-                    preview(&mut previews, doc, index, size, rotation, mode, telemetry)
+                    preview(&mut previews, doc, index, size, rotation, mode)
                 } else {
                     Err("文档已切换".to_owned())
                 };
@@ -1075,15 +1074,18 @@ fn run_document_session(
                         } else {
                             let ofd_part = match out.ofd_timings {
                                 Some(t) => {
-                                    let sub = t.fontdb_clone
+                                    let sub = t.svg_build
+                                        + t.fontdb_clone
                                         + t.embedded_fonts
                                         + t.parse_tree
                                         + t.rasterize;
                                     let other_ms = (out.engine_dur.as_secs_f64() * 1000.0
                                         - sub.as_secs_f64() * 1000.0)
                                         .max(0.0);
+                                    let fast = if t.fast_image_hits > 0 { " 快图直渲" } else { "" };
                                     format!(
-                                        " [svg/其它 {other_ms:.0}, fontdb {:.0}, 嵌字 {:.0}, 建树 {:.0}, 栅格 {:.0} | cache h={} m={} b={}]",
+                                        " [svg {:.0}, fontdb {:.0}, 嵌字 {:.0}, 建树 {:.0}, 栅格 {:.0}, 其它 {other_ms:.0}{fast} | cache h={} m={} b={}]",
+                                        t.svg_build.as_secs_f64() * 1000.0,
                                         t.fontdb_clone.as_secs_f64() * 1000.0,
                                         t.embedded_fonts.as_secs_f64() * 1000.0,
                                         t.parse_tree.as_secs_f64() * 1000.0,
@@ -1219,7 +1221,6 @@ fn preview(
     size: PreviewSize,
     rotation: Rotation,
     mode: PreviewMode,
-    telemetry: &thumbnails::ThumbTelemetry,
 ) -> Result<PreviewOutput, String> {
     let fitted_size = if rotation.swaps_axes() {
         PreviewSize {
@@ -1235,23 +1236,17 @@ fn preview(
         if let Some(buffer) = recent.get(key) {
             (buffer, true, Duration::ZERO, Duration::ZERO, None)
         } else {
-            let isolated_ofd = matches!(doc, Document::Ofd(_))
-                && telemetry.active_workers() == 0
-                && !telemetry.has_active_batch();
-            if isolated_ofd {
-                if let Document::Ofd(session) = doc {
-                    let _ = session.take_render_timings();
-                }
-            }
             // 大图预览字形/轮廓体量大且跨页命中率低，使用局部 RenderCache 渲染完即刻释放。
-            let rendered = doc.render_rgb8_timed(index, dpi, &RenderCache::new())?;
-            let ofd_timings = if isolated_ofd && telemetry.active_workers() == 0 {
-                match doc {
-                    Document::Ofd(session) => session.take_render_timings(),
-                    Document::Pdf(_) => None,
+            let (rendered, ofd_timings) = match doc {
+                Document::Pdf(pdf) => (
+                    document::render_pdf_rgb8_timed(pdf, index, dpi, &RenderCache::new())?,
+                    None,
+                ),
+                Document::Ofd(session) => {
+                    let (rendered, timings) =
+                        document::render_ofd_rgb8_profiled(session, index, dpi)?;
+                    (rendered, Some(timings))
                 }
-            } else {
-                None
             };
             if mode == PreviewMode::Hover {
                 recent.insert(key, rendered.buffer.clone());

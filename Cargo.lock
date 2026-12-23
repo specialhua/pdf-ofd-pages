@@ -3548,7 +3548,6 @@ dependencies = [
 [[package]]
 name = "ofdrw"
 version = "0.5.0"
-source = "git+https://github.com/specialhua/ofdrw-rs?rev=86eea174a6b15604a70842346823bb9ed07eaf4e#86eea174a6b15604a70842346823bb9ed07eaf4e"
 dependencies = [
  "base64",
  "cbc",
@@ -3594,7 +3593,6 @@ dependencies = [
 [[package]]
 name = "ofdrw-resvg"
 version = "0.48.1-ofdrw.2"
-source = "git+https://github.com/specialhua/ofdrw-rs?rev=86eea174a6b15604a70842346823bb9ed07eaf4e#86eea174a6b15604a70842346823bb9ed07eaf4e"
 dependencies = [
  "bytemuck",
  "gif",
@@ -3611,7 +3609,6 @@ dependencies = [
 [[package]]
 name = "ofdrw-svg2pdf"
 version = "0.13.0-ofdrw.4"
-source = "git+https://github.com/specialhua/ofdrw-rs?rev=86eea174a6b15604a70842346823bb9ed07eaf4e#86eea174a6b15604a70842346823bb9ed07eaf4e"
 dependencies = [
  "fontdb",
  "image",

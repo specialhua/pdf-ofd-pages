@@ -385,6 +385,29 @@ pub fn render_ofd_rgb8_timed(
     })
 }
 
+pub fn render_ofd_rgb8_profiled(
+    session: &ofdrw::OfdRenderSession,
+    index: usize,
+    dpi: f32,
+) -> Result<(RenderedRgb8, ofdrw::RenderTimings), String> {
+    let t0 = Instant::now();
+    let (page, timings) = session
+        .page_rgba_profiled(index, dpi.into())
+        .map_err(|e| format!("OFD 渲染失败：{e}"))?;
+    let engine_dur = t0.elapsed();
+    let t1 = Instant::now();
+    let buffer = rgba_slice_to_rgb8_buffer(&page.pixels, page.width, page.height);
+    let rgb8_dur = t1.elapsed();
+    Ok((
+        RenderedRgb8 {
+            buffer,
+            engine_dur,
+            rgb8_dur,
+        },
+        timings,
+    ))
+}
+
 fn inspect_ofd_package(session: &ofdrw::OfdRenderSession) -> OfdPackageProfile {
     let doc = session.document();
     let mut profile = OfdPackageProfile::default();
