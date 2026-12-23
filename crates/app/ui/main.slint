@@ -1299,7 +1299,10 @@ export component MainWindow inherits Window {
                         clicked => { root.export-diagnostics(); }
                     }
                 }
-                if root.thumbnail-report != "": Text { text: root.thumbnail-report; }
+                if root.thumbnail-report != "": Text {
+                    text: root.thumbnail-report;
+                    wrap: word-wrap;
+                }
                 ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;

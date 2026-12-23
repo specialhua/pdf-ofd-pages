@@ -7,9 +7,9 @@ use crate::{document, memory, MainWindow};
 use hayro::hayro_syntax::Pdf;
 use hayro::RenderCache;
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer, Weak};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
-    atomic::{AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     Arc, Condvar, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -51,6 +51,99 @@ impl ViewportTracker {
     }
 }
 
+/// 单张缩略图在后台线程采集的全链路时间戳与拆分耗时。
+#[derive(Clone, Debug)]
+pub struct TileTiming {
+    pub revision: i32,
+    pub source_index: usize,
+    pub dpi: f32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub enqueued_at: Instant,
+    pub worker_start_at: Instant,
+    pub worker_done_at: Instant,
+    pub engine_dur: Duration,
+    pub rgb8_dur: Duration,
+}
+
+/// 缩略图工作线程、预览线程与主线程之间共享的轻量遥测状态。
+#[derive(Default)]
+pub struct ThumbTelemetry {
+    timings: Mutex<HashMap<(i32, usize), TileTiming>>,
+    ofd_session: Mutex<Option<(i32, Arc<ofdrw::OfdRenderSession>)>>,
+    active_workers: AtomicUsize,
+    active_batch: AtomicBool,
+}
+
+struct WorkerActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl ThumbTelemetry {
+    pub fn set_ofd_session(&self, revision: i32, session: Option<Arc<ofdrw::OfdRenderSession>>) {
+        if let Ok(mut guard) = self.ofd_session.lock() {
+            *guard = session.map(|s| (revision, s));
+        }
+    }
+
+    pub fn take_ofd_timings(
+        &self,
+        revision: i32,
+    ) -> Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)> {
+        let session = {
+            let guard = self.ofd_session.lock().ok()?;
+            let (rev, session) = guard.as_ref()?;
+            if *rev != revision {
+                return None;
+            }
+            Arc::clone(session)
+        };
+        let timings = session.take_render_timings()?;
+        let stats = session.stats();
+        Some((timings, stats))
+    }
+
+    pub fn record_tile_timing(&self, timing: TileTiming) {
+        if let Ok(mut guard) = self.timings.lock() {
+            guard.insert((timing.revision, timing.source_index), timing);
+        }
+    }
+
+    pub fn take_tile_timing(&self, revision: i32, source_index: usize) -> Option<TileTiming> {
+        self.timings
+            .lock()
+            .ok()?
+            .remove(&(revision, source_index))
+    }
+
+    pub fn discard_stale(&self, active_revision: i32) {
+        if let Ok(mut guard) = self.timings.lock() {
+            guard.retain(|&(rev, _), _| rev == active_revision);
+        }
+    }
+
+    fn enter_worker(&self) -> WorkerActiveGuard<'_> {
+        self.active_workers.fetch_add(1, Ordering::Relaxed);
+        WorkerActiveGuard(&self.active_workers)
+    }
+
+    pub fn active_workers(&self) -> usize {
+        self.active_workers.load(Ordering::Relaxed)
+    }
+
+    pub fn set_active_batch(&self, active: bool) {
+        self.active_batch.store(active, Ordering::Relaxed);
+    }
+
+    pub fn has_active_batch(&self) -> bool {
+        self.active_batch.load(Ordering::Relaxed)
+    }
+}
+
 pub enum Source {
     Pdf(Arc<Pdf>),
     Ofd(Arc<ofdrw::OfdRenderSession>),
@@ -61,6 +154,7 @@ pub struct Task {
     pub index: usize,
     pub source: Source,
     pub dpi: f32,
+    pub enqueued_at: Instant,
 }
 
 #[derive(Default)]
@@ -131,6 +225,7 @@ fn run_pdf_batch(
     window: &Weak<MainWindow>,
     active_revision: &AtomicI32,
     viewport: &ViewportTracker,
+    telemetry: &ThumbTelemetry,
 ) -> Option<Task> {
     let batch_revision = first.revision;
     let mut cache = RenderCache::new();
@@ -141,16 +236,38 @@ fn run_pdf_batch(
         let started = Instant::now();
         let still_current = active_revision.load(Ordering::Relaxed) == current.revision;
         let still_wanted = still_current && viewport.is_wanted(current.revision, current.index);
-        let buffer = if still_wanted {
+        let rendered = if still_wanted {
+            let _guard = telemetry.enter_worker();
             if uses >= RENDER_CACHE_RESET_INTERVAL {
                 cache = RenderCache::new();
                 uses = 0;
             }
             uses += 1;
-            document::render_pdf_rgb8(&pdf, current.index, current.dpi, &cache).ok()
+            document::render_pdf_rgb8_timed(&pdf, current.index, current.dpi, &cache).ok()
         } else {
             None
         };
+        let done_at = Instant::now();
+        let (buffer, engine_dur, rgb8_dur, pixel_width, pixel_height) = match rendered {
+            Some(r) => {
+                let w = r.buffer.width();
+                let h = r.buffer.height();
+                (Some(r.buffer), r.engine_dur, r.rgb8_dur, w, h)
+            }
+            None => (None, Duration::ZERO, Duration::ZERO, 0, 0),
+        };
+        telemetry.record_tile_timing(TileTiming {
+            revision: current.revision,
+            source_index: current.index,
+            dpi: current.dpi,
+            pixel_width,
+            pixel_height,
+            enqueued_at: current.enqueued_at,
+            worker_start_at: started,
+            worker_done_at: done_at,
+            engine_dur,
+            rgb8_dur,
+        });
         complete(
             window,
             current.revision,
@@ -186,6 +303,7 @@ pub fn start(
     window: &Weak<MainWindow>,
     active_revision: &Arc<AtomicI32>,
     viewport: &Arc<ViewportTracker>,
+    telemetry: &Arc<ThumbTelemetry>,
 ) -> Pool {
     let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
     for _ in 0..worker_count() {
@@ -193,6 +311,7 @@ pub fn start(
         let window = window.clone();
         let active_revision = Arc::clone(active_revision);
         let viewport = Arc::clone(viewport);
+        let telemetry = Arc::clone(telemetry);
         std::thread::spawn(move || {
             let mut pending: Option<Task> = None;
             loop {
@@ -213,6 +332,7 @@ pub fn start(
                             &window,
                             &active_revision,
                             &viewport,
+                            &telemetry,
                         );
                     }
                     Source::Ofd(doc) => {
@@ -221,11 +341,34 @@ pub fn start(
                             active_revision.load(Ordering::Relaxed) == task.revision;
                         let still_wanted =
                             still_current && viewport.is_wanted(task.revision, task.index);
-                        let buffer = if still_wanted {
-                            document::render_ofd_rgb8(doc, task.index, task.dpi).ok()
+                        let rendered = if still_wanted {
+                            let _guard = telemetry.enter_worker();
+                            document::render_ofd_rgb8_timed(doc, task.index, task.dpi).ok()
                         } else {
                             None
                         };
+                        let done_at = Instant::now();
+                        let (buffer, engine_dur, rgb8_dur, pixel_width, pixel_height) =
+                            match rendered {
+                                Some(r) => {
+                                    let w = r.buffer.width();
+                                    let h = r.buffer.height();
+                                    (Some(r.buffer), r.engine_dur, r.rgb8_dur, w, h)
+                                }
+                                None => (None, Duration::ZERO, Duration::ZERO, 0, 0),
+                            };
+                        telemetry.record_tile_timing(TileTiming {
+                            revision: task.revision,
+                            source_index: task.index,
+                            dpi: task.dpi,
+                            pixel_width,
+                            pixel_height,
+                            enqueued_at: task.enqueued_at,
+                            worker_start_at: started,
+                            worker_done_at: done_at,
+                            engine_dur,
+                            rgb8_dur,
+                        });
                         complete(
                             &window,
                             task.revision,

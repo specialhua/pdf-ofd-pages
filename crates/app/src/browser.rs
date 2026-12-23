@@ -8,9 +8,10 @@ use crate::{
     document::{PreviewMode, PreviewSize},
     grid::Grid,
     pages::{format_ranges, ExportPage, ExportScope, PageList, Rotation},
+    report::DiagnosticLog,
     screen_preview::{PreviewAction, Screen, ScreenPreviewHost},
     thumb_codec::CompressedRgb,
-    thumbnails::{self, ViewportTracker},
+    thumbnails::{self, ThumbTelemetry, ViewportTracker},
 };
 use crate::{DetailWindow, Job, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds};
 use slint::winit_030::{
@@ -24,11 +25,11 @@ use slint::{
     ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "desktop")]
 const L1_CACHE_PAGES: usize = 32;
@@ -52,6 +53,30 @@ const SCROLL_IDLE: Duration = Duration::from_millis(70);
 #[cfg(not(feature = "desktop"))]
 const SCROLL_IDLE: Duration = Duration::from_millis(180);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
+
+pub fn schedule_summary() -> String {
+    let prefetch = if cfg!(feature = "desktop") {
+        "开启"
+    } else {
+        "关闭"
+    };
+    let edge_caps = if cfg!(feature = "desktop") {
+        "576/768/896px"
+    } else {
+        "448/576/640px"
+    };
+    format!(
+        "线程 {}，OFD滚动防抖 {} ms，预取 {}，长边上限 {}，L1 {}页/{}MB，L2 {}页/{}MB",
+        thumbnails::worker_count(),
+        SCROLL_IDLE.as_millis(),
+        prefetch,
+        edge_caps,
+        L1_CACHE_PAGES,
+        L1_CACHE_BYTES / (1024 * 1024),
+        L2_CACHE_PAGES,
+        L2_CACHE_BYTES / (1024 * 1024),
+    )
+}
 
 struct HotThumbnail {
     source_index: usize,
@@ -168,7 +193,20 @@ impl ThumbnailCache {
     }
 
     /// 命中时刷新 LRU 顺序；若命中 L2 温缓存则即时解码回升至 L1。
-    fn get_for_display(&mut self, source_index: usize, rotation: Rotation) -> Option<(u32, Option<Image>)> {
+    fn get_for_display(
+        &mut self,
+        source_index: usize,
+        rotation: Rotation,
+    ) -> Option<(u32, Option<Image>)> {
+        self.get_for_display_timed(source_index, rotation)
+            .map(|(edge, image, _)| (edge, image))
+    }
+
+    fn get_for_display_timed(
+        &mut self,
+        source_index: usize,
+        rotation: Rotation,
+    ) -> Option<(u32, Option<Image>, Option<Duration>)> {
         if let Some(pos) = self
             .hot
             .iter()
@@ -181,7 +219,7 @@ impl ThumbnailCache {
             let after = entry.bytes();
             self.hot_bytes = self.hot_bytes.saturating_sub(before) + after;
             self.hot.push_back(entry);
-            return Some((edge, image));
+            return Some((edge, image, None));
         }
 
         if let Some(pos) = self
@@ -189,6 +227,7 @@ impl ThumbnailCache {
             .iter()
             .position(|entry| entry.source_index == source_index)
         {
+            let t0 = Instant::now();
             let warm = self.warm.remove(pos).unwrap();
             self.warm_bytes = self.warm_bytes.saturating_sub(warm.compressed.byte_len());
             let decoded = warm.compressed.decode().map(Image::from_rgb8);
@@ -202,19 +241,19 @@ impl ThumbnailCache {
             let edge = hot.edge;
             self.hot_bytes += hot.bytes();
             self.hot.push_back(hot);
-            return Some((edge, image));
+            return Some((edge, image, Some(t0.elapsed())));
         }
         None
     }
 
-    fn evict(&mut self, visible_sources: &HashSet<usize>, min_hot_pages: usize) {
+    fn evict(&mut self, visible_sources: &HashSet<usize>, min_hot_pages: usize) -> (usize, Duration) {
         self.evict_with_limits(
             visible_sources,
             L1_CACHE_PAGES.max(min_hot_pages),
             L1_CACHE_BYTES,
             L2_CACHE_PAGES,
             L2_CACHE_BYTES,
-        );
+        )
     }
 
     fn evict_with_limits(
@@ -224,7 +263,9 @@ impl ThumbnailCache {
         max_hot_bytes: usize,
         max_warm_pages: usize,
         max_warm_bytes: usize,
-    ) {
+    ) -> (usize, Duration) {
+        let mut demoted = 0usize;
+        let mut demote_dur = Duration::ZERO;
         while self.hot.len() > max_hot_pages || self.hot_bytes > max_hot_bytes {
             let Some(slot) = self
                 .hot
@@ -235,28 +276,38 @@ impl ThumbnailCache {
             };
             let evicted = self.hot.remove(slot).unwrap();
             self.hot_bytes = self.hot_bytes.saturating_sub(evicted.bytes());
-            self.demote_to_warm(evicted, max_warm_pages, max_warm_bytes);
+            let t0 = Instant::now();
+            if self.demote_to_warm(evicted, max_warm_pages, max_warm_bytes) {
+                demoted += 1;
+                demote_dur += t0.elapsed();
+            }
         }
+        (demoted, demote_dur)
     }
 
-    fn demote_to_warm(&mut self, entry: HotThumbnail, max_warm_pages: usize, max_warm_bytes: usize) {
+    fn demote_to_warm(
+        &mut self,
+        entry: HotThumbnail,
+        max_warm_pages: usize,
+        max_warm_bytes: usize,
+    ) -> bool {
         if max_warm_pages == 0 || max_warm_bytes == 0 {
-            return;
+            return false;
         }
         let Some(image) = entry.image else {
-            return;
+            return false;
         };
         let size = image.size();
         if size.width == 0 || size.height == 0 {
-            return;
+            return false;
         }
         let Some(rgb) = image.to_rgb8() else {
-            return;
+            return false;
         };
         let compressed = CompressedRgb::encode(&rgb);
         let len = compressed.byte_len();
         if len > max_warm_bytes {
-            return;
+            return false;
         }
         if let Some(pos) = self
             .warm
@@ -282,6 +333,7 @@ impl ThumbnailCache {
             edge: entry.edge,
             compressed,
         });
+        true
     }
 }
 
@@ -351,6 +403,114 @@ fn rotate_slint_image(image: &Image, rotation: Rotation) -> Image {
 #[derive(Clone, Copy)]
 struct ThumbnailRequest {
     edge: u32,
+    enqueued_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ThumbSample {
+    render_ms: i32,
+    visible_ms: Option<u32>,
+    edge: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    FirstScreen,
+    Scroll,
+    Viewport,
+}
+
+impl BatchKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FirstScreen => "首屏",
+            Self::Scroll => "滚动",
+            Self::Viewport => "视口",
+        }
+    }
+}
+
+struct TileRecord {
+    source_index: usize,
+    requested_edge: u32,
+    dpi: f32,
+    pixel_width: u32,
+    pixel_height: u32,
+    visible_ms: Option<u32>,
+    wait_dispatch_ms: Option<u32>,
+    queue_ms: u32,
+    engine_dur: Duration,
+    rgb8_dur: Duration,
+    ui_post_ms: u32,
+    ui_apply_ms: u32,
+    loaded: bool,
+}
+
+impl TileRecord {
+    fn render_dur(&self) -> Duration {
+        self.engine_dur + self.rgb8_dur
+    }
+
+    fn render_ms(&self) -> u32 {
+        dur_ms_u32(self.render_dur())
+    }
+}
+
+struct ThumbBatch {
+    id: u64,
+    kind: BatchKind,
+    started_at: Instant,
+    scroll_debounce_ms: u32,
+    first_tile_ms: Option<u32>,
+    records: Vec<TileRecord>,
+    qoi_demoted: usize,
+    qoi_demote_dur: Duration,
+    l2_promoted: usize,
+    l2_decode_dur: Duration,
+}
+
+impl ThumbBatch {
+    fn new(id: u64, kind: BatchKind, started_at: Instant, scroll_debounce_ms: u32) -> Self {
+        Self {
+            id,
+            kind,
+            started_at,
+            scroll_debounce_ms,
+            first_tile_ms: None,
+            records: Vec::new(),
+            qoi_demoted: 0,
+            qoi_demote_dur: Duration::ZERO,
+            l2_promoted: 0,
+            l2_decode_dur: Duration::ZERO,
+        }
+    }
+}
+
+struct RefreshOutcome {
+    all_visible_ready: bool,
+    visible_count: usize,
+    columns: usize,
+    window_width: u32,
+    window_height: u32,
+    scale: f32,
+    pending_count: usize,
+    ofd_timings: Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)>,
+}
+
+fn dur_ms_u32(d: Duration) -> u32 {
+    d.as_millis().min(u32::MAX as u128) as u32
+}
+
+fn dur_ms_f64(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn median_u32(values: &mut [u32]) -> Option<u32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    Some(values[values.len() / 2])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -385,7 +545,11 @@ struct State {
     source_ratios: Vec<f32>,
     grid: Option<Grid>,
     is_ofd: bool,
-    thumbnail_times: VecDeque<i32>,
+    thumbnail_samples: VecDeque<ThumbSample>,
+    visible_since: HashMap<usize, Instant>,
+    last_scroll_at: Option<Instant>,
+    next_batch_id: u64,
+    active_batch: Option<ThumbBatch>,
     drag: Option<DragState>,
     /// 「只看导出页」：网格只显示将要导出的页。
     export_only: bool,
@@ -455,6 +619,8 @@ pub struct Browser {
     window: Weak<MainWindow>,
     worker: Sender<Job>,
     viewport: Arc<ViewportTracker>,
+    telemetry: Arc<ThumbTelemetry>,
+    diagnostics: Arc<Mutex<DiagnosticLog>>,
     state: RefCell<State>,
     tiles: Rc<VecModel<Thumbnail>>,
     removed: Rc<VecModel<RemovedPage>>,
@@ -482,13 +648,21 @@ pub struct Browser {
 impl Browser {
     #[cfg(test)]
     pub fn connect(window: &MainWindow, worker: Sender<Job>) -> Rc<Self> {
-        Self::connect_with_viewport(window, worker, Arc::default())
+        Self::connect_with_viewport(
+            window,
+            worker,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
     }
 
     pub fn connect_with_viewport(
         window: &MainWindow,
         worker: Sender<Job>,
         viewport: Arc<ViewportTracker>,
+        telemetry: Arc<ThumbTelemetry>,
+        diagnostics: Arc<Mutex<DiagnosticLog>>,
     ) -> Rc<Self> {
         let tiles = Rc::new(VecModel::default());
         window.set_thumbnails(tiles.clone().into());
@@ -498,6 +672,8 @@ impl Browser {
             window: window.as_weak(),
             worker,
             viewport,
+            telemetry,
+            diagnostics,
             state: RefCell::default(),
             tiles,
             removed,
@@ -539,8 +715,24 @@ impl Browser {
             state.is_ofd = is_ofd;
             state.cache.clear();
             state.pending.retain(|(rev, _), _| *rev == revision);
-            state.thumbnail_times.clear();
+            state.thumbnail_samples.clear();
+            state.visible_since.clear();
+            state.last_scroll_at = None;
+            state.next_batch_id = state.next_batch_id.wrapping_add(1);
+            let batch_id = state.next_batch_id;
+            state.active_batch = if ratios.row_count() > 0 {
+                Some(ThumbBatch::new(
+                    batch_id,
+                    BatchKind::FirstScreen,
+                    Instant::now(),
+                    0,
+                ))
+            } else {
+                None
+            };
+            let has_batch = state.active_batch.is_some();
             drop(state);
+            view.telemetry.set_active_batch(has_batch);
             crate::perf::log(
                 "grid_opened",
                 &format!(
@@ -572,7 +764,9 @@ impl Browser {
         });
 
         let view = Rc::clone(&browser);
-        window.on_thumbnail_window_changed(move || view.refresh());
+        window.on_thumbnail_window_changed(move || {
+            let _ = view.refresh();
+        });
 
         let view = Rc::clone(&browser);
         window.on_grid_moved(move || view.grid_moved());
@@ -845,16 +1039,55 @@ impl Browser {
 
         let view = Rc::clone(&browser);
         window.on_thumbnail_ready(move |revision, source_index, image, loaded, elapsed| {
-            let stats = {
+            let ui_recv_at = Instant::now();
+            let source_index = source_index as usize;
+            let timing = view.telemetry.take_tile_timing(revision, source_index);
+            let mut completed_record: Option<TileRecord> = None;
+            let live_summary = {
                 let mut state = view.state.borrow_mut();
-                let source_index = source_index as usize;
                 let request = state.pending.remove(&(revision, source_index));
                 let cancelled = !loaded && elapsed < 0;
                 if let Some(request) = request.filter(|_| revision == state.revision && !cancelled)
                 {
+                    let first_seen = state.visible_since.remove(&source_index);
                     state
                         .cache
                         .insert(source_index, request.edge, image, loaded);
+                    let (
+                        dpi,
+                        pixel_width,
+                        pixel_height,
+                        enqueued_at,
+                        queue_ms,
+                        engine_dur,
+                        rgb8_dur,
+                        ui_post_ms,
+                    ) = match timing {
+                        Some(t) => (
+                            t.dpi,
+                            t.pixel_width,
+                            t.pixel_height,
+                            t.enqueued_at,
+                            dur_ms_u32(t.worker_start_at.saturating_duration_since(t.enqueued_at)),
+                            t.engine_dur,
+                            t.rgb8_dur,
+                            dur_ms_u32(ui_recv_at.saturating_duration_since(t.worker_done_at)),
+                        ),
+                        None => (
+                            0.0,
+                            0,
+                            0,
+                            request.enqueued_at,
+                            0,
+                            Duration::from_millis(elapsed.max(0) as u64),
+                            Duration::ZERO,
+                            0,
+                        ),
+                    };
+                    let wait_dispatch_ms = first_seen
+                        .map(|seen| dur_ms_u32(enqueued_at.saturating_duration_since(seen)));
+                    let visible_ms_before_refresh = first_seen
+                        .map(|seen| dur_ms_u32(ui_recv_at.saturating_duration_since(seen)));
                     if loaded {
                         crate::perf::log_first_tile_if_needed(
                             revision,
@@ -862,25 +1095,46 @@ impl Browser {
                             request.edge,
                             elapsed,
                         );
-                        state.thumbnail_times.push_back(elapsed);
-                        if state.thumbnail_times.len() > 24 {
-                            state.thumbnail_times.pop_front();
+                        state.thumbnail_samples.push_back(ThumbSample {
+                            render_ms: elapsed.max(0),
+                            visible_ms: visible_ms_before_refresh,
+                            edge: request.edge,
+                        });
+                        if state.thumbnail_samples.len() > 24 {
+                            state.thumbnail_samples.pop_front();
                         }
                     }
-                    let mut times: Vec<_> = state.thumbnail_times.iter().copied().collect();
-                    times.sort_unstable();
-                    times
-                        .get(times.len() / 2)
-                        .map(|&median| (times.len(), median, request.edge))
+                    completed_record = Some(TileRecord {
+                        source_index,
+                        requested_edge: request.edge,
+                        dpi,
+                        pixel_width,
+                        pixel_height,
+                        visible_ms: visible_ms_before_refresh,
+                        wait_dispatch_ms,
+                        queue_ms,
+                        engine_dur,
+                        rgb8_dur,
+                        ui_post_ms,
+                        ui_apply_ms: 0,
+                        loaded,
+                    });
+                    format_live_thumbnail_summary(&state.thumbnail_samples, request.edge)
                 } else {
                     None
                 }
             };
             if let Some(window) = view.window.upgrade() {
-                if let Some((count, median, edge)) = stats {
+                if let Some(summary) = live_summary {
+                    let size = window.window().size();
+                    let scale = window.window().scale_factor();
+                    let cols = window.get_grid_columns();
                     window.set_thumbnail_report(
                         format!(
-                            "最近 {count} 张缩略图，单页耗时中位数 {median} ms，最近请求长边 {edge} px"
+                            "{summary}｜{} 线程，{cols} 列，{}×{} @{scale:.2}x",
+                            thumbnails::worker_count(),
+                            size.width,
+                            size.height,
                         )
                         .into(),
                     );
@@ -889,7 +1143,72 @@ impl Browser {
                     view.fill_removed();
                 }
             }
-            view.refresh();
+            let outcome = view.refresh();
+            let ui_apply_ms = dur_ms_u32(ui_recv_at.elapsed());
+            let flushed = {
+                let mut state = view.state.borrow_mut();
+                if let Some(mut record) = completed_record {
+                    if revision == state.revision {
+                        record.ui_apply_ms = ui_apply_ms;
+                        if let Some(v) = record.visible_ms.as_mut() {
+                            *v = v.saturating_add(ui_apply_ms);
+                        }
+                        if let Some(batch) = state.active_batch.as_mut() {
+                            if record.loaded && batch.first_tile_ms.is_none() {
+                                batch.first_tile_ms = Some(dur_ms_u32(batch.started_at.elapsed()));
+                            }
+                            batch.records.push(record);
+                        }
+                    }
+                }
+                let should_flush = state.active_batch.as_ref().is_some_and(|batch| {
+                    !batch.records.is_empty()
+                        && (outcome.all_visible_ready || outcome.pending_count == 0)
+                });
+                if should_flush {
+                    let batch = state.active_batch.take().unwrap();
+                    let is_ofd = state.is_ofd;
+                    let rev = state.revision;
+                    Some((batch, is_ofd, rev))
+                } else {
+                    None
+                }
+            };
+            if let Some((batch, is_ofd, rev)) = flushed {
+                view.telemetry.set_active_batch(false);
+                let ofd_timings = outcome.ofd_timings.or_else(|| {
+                    is_ofd
+                        .then(|| view.telemetry.take_ofd_timings(rev))
+                        .flatten()
+                });
+                let batch_id = batch.id;
+                let entry = format_thumb_batch(&batch, &outcome, is_ofd, ofd_timings);
+                let report = {
+                    let mut log = view.diagnostics.lock().unwrap();
+                    log.push_batch(batch_id, entry);
+                    log.format()
+                };
+                if let Some(window) = view.window.upgrade() {
+                    window.set_report(report.into());
+                }
+                let flush_at = Instant::now();
+                let diagnostics = Arc::clone(&view.diagnostics);
+                let weak = view.window.clone();
+                Timer::single_shot(Duration::ZERO, move || {
+                    let paint_ms = flush_at.elapsed().as_millis();
+                    let updated = diagnostics.lock().ok().and_then(|mut log| {
+                        log.patch_batch(
+                            batch_id,
+                            "，末帧绘制 测量中…",
+                            &format!("，末帧绘制 {paint_ms} ms"),
+                        )
+                        .then(|| log.format())
+                    });
+                    if let (Some(report), Some(window)) = (updated, weak.upgrade()) {
+                        window.set_report(report.into());
+                    }
+                });
+            }
         });
 
         let view = Rc::clone(&browser);
@@ -1256,16 +1575,23 @@ impl Browser {
     fn grid_moved(self: &Rc<Self>) {
         self.cancel_preview();
         self.blocked_hover.set(None);
-        if self.state.borrow().is_ofd {
+        let is_ofd = {
+            let mut state = self.state.borrow_mut();
+            if state.is_ofd {
+                state.last_scroll_at.get_or_insert_with(Instant::now);
+            }
+            state.is_ofd
+        };
+        if is_ofd {
             let view = Rc::downgrade(self);
             self.scroll_timer
                 .start(TimerMode::SingleShot, SCROLL_IDLE, move || {
                     if let Some(view) = view.upgrade() {
-                        view.refresh();
+                        let _ = view.refresh();
                     }
                 });
         }
-        self.refresh();
+        let _ = self.refresh();
     }
 
     // 按下与松开可能分属主窗和精确预览窗，只在按下时切换。
@@ -1929,11 +2255,22 @@ impl Browser {
         }
     }
 
-    fn refresh(&self) {
+    fn refresh(&self) -> RefreshOutcome {
         let Some(window) = self.window.upgrade() else {
-            return;
+            return RefreshOutcome {
+                all_visible_ready: false,
+                visible_count: 0,
+                columns: 0,
+                window_width: 0,
+                window_height: 0,
+                scale: 1.0,
+                pending_count: 0,
+                ofd_timings: None,
+            };
         };
-        let (thumbnails, content_height, scroll_target) = {
+        let now = Instant::now();
+        let win_size = window.window().size();
+        let (thumbnails, content_height, scroll_target, outcome) = {
             let mut state = self.state.borrow_mut();
             state.sync_view();
             let total = state.view.len();
@@ -1968,6 +2305,9 @@ impl Browser {
                 .clone()
                 .map(|position| state.pages.entries[state.view[position]].source_index)
                 .collect();
+            state
+                .visible_since
+                .retain(|source, _| visible_sources.contains(source));
             let mut missing = Vec::new();
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
@@ -1977,6 +2317,8 @@ impl Browser {
             let show_all_sources =
                 state.export_only && state.pages.export_scope() == ExportScope::Selected;
             let mut thumbnails = Vec::with_capacity(visible.len());
+            let mut l2_promoted = 0usize;
+            let mut l2_decode_dur = Duration::ZERO;
             for slot in visible {
                 let entry = state.view[slot];
                 let page = state.pages.entries[entry];
@@ -1988,13 +2330,18 @@ impl Browser {
                 let edge = thumbnail_edge(paper_width, paper_height, scale);
                 let (ready, failed, image) = match state
                     .cache
-                    .get_for_display(page.source_index, page.rotation)
+                    .get_for_display_timed(page.source_index, page.rotation)
                 {
                     None => {
+                        state.visible_since.entry(page.source_index).or_insert(now);
                         missing.push((page.source_index, edge));
                         (false, false, Image::default())
                     }
-                    Some((cached_edge, img)) => {
+                    Some((cached_edge, img, l2_dur)) => {
+                        if let Some(dur) = l2_dur {
+                            l2_promoted += 1;
+                            l2_decode_dur += dur;
+                        }
                         if cached_edge < edge {
                             upgrades.push((page.source_index, edge));
                         }
@@ -2033,11 +2380,17 @@ impl Browser {
                     }
                 }
             }
+            let all_visible_ready =
+                !thumbnails.is_empty() && thumbnails.iter().all(|tile| tile.ready);
             if crate::perf::enabled()
-                && !thumbnails.is_empty()
-                && thumbnails.iter().all(|tile| tile.ready && !tile.failed)
+                && all_visible_ready
+                && thumbnails.iter().all(|tile| !tile.failed)
             {
-                let mut times: Vec<_> = state.thumbnail_times.iter().copied().collect();
+                let mut times: Vec<_> = state
+                    .thumbnail_samples
+                    .iter()
+                    .map(|s| s.render_ms)
+                    .collect();
                 times.sort_unstable();
                 let median = times.get(times.len() / 2).copied();
                 let sample_edge = thumbnails
@@ -2052,7 +2405,48 @@ impl Browser {
                 );
             }
             // 在完成本次可见页回升后再淘汰 L1（并降级至 L2 压缩缓存），确保可见页不被误逐。
-            state.cache.evict(&visible_sources, visible_range.len());
+            let (qoi_demoted, qoi_demote_dur) =
+                state.cache.evict(&visible_sources, visible_range.len());
+
+            if !missing.is_empty() && state.active_batch.is_none() {
+                // 新批次开始前若无并发缩略图线程，顺便清掉闲时预取遗留的 OFD 阶段计时，避免串批。
+                if state.is_ofd && self.telemetry.active_workers() == 0 {
+                    let _ = self.telemetry.take_ofd_timings(state.revision);
+                }
+                state.next_batch_id = state.next_batch_id.wrapping_add(1);
+                let batch_id = state.next_batch_id;
+                let (kind, started_at, debounce_ms) = match state.last_scroll_at.take() {
+                    Some(scroll_at) => (
+                        BatchKind::Scroll,
+                        scroll_at,
+                        if state.is_ofd {
+                            SCROLL_IDLE.as_millis() as u32
+                        } else {
+                            0
+                        },
+                    ),
+                    None => (BatchKind::Viewport, now, 0),
+                };
+                state.active_batch = Some(ThumbBatch::new(batch_id, kind, started_at, debounce_ms));
+                self.telemetry.set_active_batch(true);
+            } else if !self.scroll_timer.running() && missing.is_empty() {
+                state.last_scroll_at = None;
+            }
+            if let Some(batch) = state.active_batch.as_mut() {
+                batch.qoi_demoted += qoi_demoted;
+                batch.qoi_demote_dur += qoi_demote_dur;
+                batch.l2_promoted += l2_promoted;
+                batch.l2_decode_dur += l2_decode_dur;
+            }
+            // 在派发预取任务之前先取出本屏 OFD 引擎阶段累计耗时，避免预取任务混入本屏数据。
+            let ofd_timings = if all_visible_ready
+                && state.is_ofd
+                && state.active_batch.is_some()
+            {
+                self.telemetry.take_ofd_timings(state.revision)
+            } else {
+                None
+            };
 
             #[cfg(feature = "desktop")]
             let mut wanted_sources = visible_sources;
@@ -2083,9 +2477,9 @@ impl Browser {
             }
             self.viewport.update(state.revision, wanted_sources);
 
+            let revision = state.revision;
             if !window.get_busy() && !self.scroll_timer.running() {
                 let limit = thumbnails::worker_count();
-                let revision = state.revision;
                 let active = state
                     .pending
                     .keys()
@@ -2104,22 +2498,39 @@ impl Browser {
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         state.pending.entry(key)
                     {
+                        let enqueued_at = Instant::now();
                         if self
                             .worker
-                            .send(Job::Thumbnail(key.0, key.1, edge))
+                            .send(Job::Thumbnail(key.0, key.1, edge, enqueued_at))
                             .is_err()
                         {
                             break;
                         }
-                        slot.insert(ThumbnailRequest { edge });
+                        slot.insert(ThumbnailRequest { edge, enqueued_at });
                         available -= 1;
                     }
                 }
             }
+            let pending_count = state
+                .pending
+                .keys()
+                .filter(|(rev, _)| *rev == revision)
+                .count();
+            let outcome = RefreshOutcome {
+                all_visible_ready,
+                visible_count: thumbnails.len(),
+                columns,
+                window_width: win_size.width,
+                window_height: win_size.height,
+                scale,
+                pending_count,
+                ofd_timings,
+            };
             (
                 thumbnails,
                 content_height,
                 scroll_target.map(|top| top.min(max_scroll)),
+                outcome,
             )
         };
         window.set_grid_content_height(content_height);
@@ -2127,6 +2538,7 @@ impl Browser {
             window.invoke_scroll_thumbnail_grid(top);
         }
         self.update_tiles(thumbnails);
+        outcome
     }
 
     fn update_tiles(&self, thumbnails: Vec<Thumbnail>) {
@@ -2158,6 +2570,200 @@ impl Browser {
             }
         }
     }
+}
+
+fn format_live_thumbnail_summary(samples: &VecDeque<ThumbSample>, edge: u32) -> Option<String> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut render_times: Vec<u32> = samples.iter().map(|s| s.render_ms.max(0) as u32).collect();
+    let render_med = median_u32(&mut render_times)?;
+    let render_min = *render_times.first().unwrap_or(&0);
+    let render_max = *render_times.last().unwrap_or(&0);
+    let mut visible_times: Vec<u32> = samples.iter().filter_map(|s| s.visible_ms).collect();
+    let visible_part = if let Some(vis_med) = median_u32(&mut visible_times) {
+        let vis_max = *visible_times.last().unwrap_or(&vis_med);
+        format!("，「加载中…→完成」中位 {vis_med} ms（最大 {vis_max} ms）")
+    } else {
+        String::new()
+    };
+    let latest_edge = samples.back().map_or(edge, |s| s.edge);
+    Some(format!(
+        "最近 {} 张缩略图：单页渲染中位 {render_med} ms（{render_min}–{render_max} ms）{visible_part}，请求长边 {latest_edge} px",
+        samples.len(),
+    ))
+}
+
+fn format_thumb_batch(
+    batch: &ThumbBatch,
+    outcome: &RefreshOutcome,
+    is_ofd: bool,
+    ofd_timings: Option<(ofdrw::RenderTimings, ofdrw::RenderSessionStats)>,
+) -> String {
+    let total = batch.records.len();
+    let loaded_records: Vec<&TileRecord> = batch.records.iter().filter(|r| r.loaded).collect();
+    let failed_count = total - loaded_records.len();
+    let wall_ms = dur_ms_u32(batch.started_at.elapsed());
+    let first_ms = batch.first_tile_ms.unwrap_or(wall_ms);
+    let workers = thumbnails::worker_count();
+    let edge = batch
+        .records
+        .last()
+        .map_or(0, |r| r.requested_edge);
+    let status_tag = if outcome.all_visible_ready {
+        format!("完成 {}/{}", loaded_records.len(), outcome.visible_count)
+    } else {
+        format!("部分 {}/{}", loaded_records.len(), outcome.visible_count)
+    };
+    let failed_suffix = if failed_count > 0 {
+        format!("，失败 {failed_count}")
+    } else {
+        String::new()
+    };
+    let debounce_suffix = if batch.scroll_debounce_ms > 0 {
+        format!("，含滚动防抖 {} ms", batch.scroll_debounce_ms)
+    } else {
+        String::new()
+    };
+
+    let render_sum: Duration = loaded_records.iter().map(|r| r.render_dur()).sum();
+    let engine_sum: Duration = loaded_records.iter().map(|r| r.engine_dur).sum();
+    let rgb8_sum: Duration = loaded_records.iter().map(|r| r.rgb8_dur).sum();
+    let parallelism = if wall_ms > 0 {
+        dur_ms_f64(render_sum) / f64::from(wall_ms)
+    } else {
+        0.0
+    };
+
+    let mut ui_posts: Vec<u32> = batch.records.iter().map(|r| r.ui_post_ms).collect();
+    let mut ui_applies: Vec<u32> = batch.records.iter().map(|r| r.ui_apply_ms).collect();
+    let ui_post_med = median_u32(&mut ui_posts).unwrap_or(0);
+    let ui_post_max = *ui_posts.last().unwrap_or(&0);
+    let ui_apply_med = median_u32(&mut ui_applies).unwrap_or(0);
+    let ui_apply_max = *ui_applies.last().unwrap_or(&0);
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "缩略图批次（{}，{}{failed_suffix}，{workers} 线程，{} 列，{}×{} @{:.2}x，长边 {edge} px{debounce_suffix}）：",
+        batch.kind.label(),
+        status_tag,
+        outcome.columns,
+        outcome.window_width,
+        outcome.window_height,
+        outcome.scale,
+    ));
+    lines.push(format!(
+        "  首张 {first_ms} ms，全屏 {wall_ms} ms（并发效率 {parallelism:.2}x），回传UI中位 {ui_post_med} ms（最大 {ui_post_max} ms），刷新UI中位 {ui_apply_med} ms（最大 {ui_apply_max} ms），末帧绘制 测量中…"
+    ));
+
+    let mut vis_times: Vec<u32> = loaded_records.iter().filter_map(|r| r.visible_ms).collect();
+    let mut wait_times: Vec<u32> = loaded_records
+        .iter()
+        .filter_map(|r| r.wait_dispatch_ms)
+        .collect();
+    let mut queue_times: Vec<u32> = loaded_records.iter().map(|r| r.queue_ms).collect();
+    if let Some(vis_med) = median_u32(&mut vis_times) {
+        let vis_max = *vis_times.last().unwrap_or(&vis_med);
+        let wait_med = median_u32(&mut wait_times).unwrap_or(0);
+        let queue_med = median_u32(&mut queue_times).unwrap_or(0);
+        let queue_max = *queue_times.last().unwrap_or(&0);
+        lines.push(format!(
+            "  从「加载中…」到完成：中位 {vis_med} ms，最大 {vis_max} ms（槽位/防抖等待中位 {wait_med} ms，队列中位 {queue_med} ms / 最大 {queue_max} ms）"
+        ));
+    }
+
+    let mut render_times: Vec<u32> = loaded_records.iter().map(|r| r.render_ms()).collect();
+    if let Some(render_med) = median_u32(&mut render_times) {
+        let render_min = *render_times.first().unwrap_or(&0);
+        let render_max = *render_times.last().unwrap_or(&0);
+        lines.push(format!(
+            "  单页纯渲染：中位 {render_med} ms，最小 {render_min} ms，最大 {render_max} ms（累计 {:.0} ms，其中 rgb8 {:.0} ms）",
+            dur_ms_f64(render_sum),
+            dur_ms_f64(rgb8_sum),
+        ));
+    }
+
+    if is_ofd {
+        if let Some((t, stats)) = ofd_timings {
+            let sub_sum = t.fontdb_clone + t.embedded_fonts + t.parse_tree + t.rasterize;
+            let other_ms = (dur_ms_f64(engine_sum) - dur_ms_f64(sub_sum)).max(0.0);
+            let counted = t.hits + t.misses + t.bypasses;
+            let fallback_warn = if !loaded_records.is_empty() && stats.source_xml_parses == 0 {
+                " [⚠ 索引回退: source_xml_parses=0]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  OFD 引擎阶段累计（{counted} 次）：svg/其它 {other_ms:.0} ms，fontdb克隆 {:.0} ms，内嵌字体 {:.0} ms，SVG建树 {:.0} ms，栅格化 {:.0} ms | 树缓存 hit={} miss={} bypass={} | 解析 pages={} xml={} pageRes={}{fallback_warn}",
+                dur_ms_f64(t.fontdb_clone),
+                dur_ms_f64(t.embedded_fonts),
+                dur_ms_f64(t.parse_tree),
+                dur_ms_f64(t.rasterize),
+                t.hits,
+                t.misses,
+                t.bypasses,
+                stats.pages_scans,
+                stats.source_xml_parses,
+                stats.page_res_parses,
+            ));
+        }
+    }
+
+    if batch.qoi_demoted > 0 || batch.l2_promoted > 0 {
+        lines.push(format!(
+            "  缓存动作：L1→L2 QOI 压缩 {} 张（{:.1} ms），L2→L1 解码 {} 张（{:.1} ms）",
+            batch.qoi_demoted,
+            dur_ms_f64(batch.qoi_demote_dur),
+            batch.l2_promoted,
+            dur_ms_f64(batch.l2_decode_dur),
+        ));
+    }
+
+    lines.push("  逐页明细（总=加载中→完成，等=槽位+防抖，排=队列，渲=引擎+rgb8，UI=回传+刷新）：".into());
+    let mut selected_indices: Vec<usize> = if batch.records.len() <= 16 {
+        (0..batch.records.len()).collect()
+    } else {
+        let mut idxs: Vec<usize> = (0..8).collect();
+        let mut by_slow: Vec<usize> = (8..batch.records.len()).collect();
+        by_slow.sort_by(|&a, &b| {
+            batch.records[b]
+                .render_dur()
+                .cmp(&batch.records[a].render_dur())
+        });
+        idxs.extend(by_slow.into_iter().take(8));
+        idxs.sort_unstable();
+        idxs
+    };
+    selected_indices.dedup();
+    for idx in selected_indices {
+        let r = &batch.records[idx];
+        let page_no = r.source_index + 1;
+        if !r.loaded {
+            lines.push(format!("  p{page_no}: 失败（排={}ms UI={}+{}ms）", r.queue_ms, r.ui_post_ms, r.ui_apply_ms));
+            continue;
+        }
+        let total_str = r
+            .visible_ms
+            .map_or_else(|| "-".into(), |v| format!("{v}ms"));
+        let wait_str = r
+            .wait_dispatch_ms
+            .map_or_else(|| "-".into(), |v| v.to_string());
+        let eng_ms = dur_ms_u32(r.engine_dur);
+        let rgb_ms = dur_ms_u32(r.rgb8_dur);
+        lines.push(format!(
+            "  p{page_no}: 总={total_str}(等={wait_str} 排={} 渲={eng_ms}+{rgb_ms} UI={}+{}) {}×{}@{:.0}dpi",
+            r.queue_ms,
+            r.ui_post_ms,
+            r.ui_apply_ms,
+            r.pixel_width,
+            r.pixel_height,
+            r.dpi,
+        ));
+    }
+    if batch.records.len() > 16 {
+        lines.push(format!("  （本批共 {} 张，已显示前 8 张与最慢 8 张）", batch.records.len()));
+    }
+    lines.join("\n")
 }
 
 /// 底栏导出摘要：让用户在点击导出前就知道会得到哪些页。
@@ -2306,15 +2912,15 @@ mod tests {
         window.set_page_count(2);
         window.set_source_page_count(2);
         browser.refresh();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 1, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 1, _, _))));
 
         // 收到被视口跳过取消的回调（loaded=false, elapsed=-1）：不应标记为渲染失败，且下次刷新可重新调度。
         window.invoke_thumbnail_ready(1, 0, Image::default(), false, -1);
         let tile0 = window.get_thumbnails().row_data(0).unwrap();
         assert!(!tile0.failed);
         assert!(!tile0.ready);
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _, _))));
     }
 
     #[test]
@@ -2595,7 +3201,7 @@ mod tests {
         browser.refresh();
         for expected in 0..limit {
             assert!(
-                matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _)) if page == expected)
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _, _)) if page == expected)
             );
         }
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -2677,7 +3283,7 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         window.invoke_thumbnail_ready(1, 0, Image::default(), true, 20);
         assert!(
-            matches!(requests.try_recv(), Ok(Job::Thumbnail(1, index, _)) if index == first_visible)
+            matches!(requests.try_recv(), Ok(Job::Thumbnail(1, index, _, _)) if index == first_visible)
         );
 
         window.invoke_document_opened(2, ratios(), false);
@@ -2685,7 +3291,7 @@ mod tests {
         window.invoke_thumbnail_ready(1, first_visible as i32, Image::default(), true, 20);
         for expected in 0..limit {
             assert!(
-                matches!(requests.try_recv(), Ok(Job::Thumbnail(2, page, _)) if page == expected)
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(2, page, _, _)) if page == expected)
             );
         }
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -2706,7 +3312,7 @@ mod tests {
         let initial_ofd = limit.min(window.get_thumbnails().row_count());
         for expected in 0..initial_ofd {
             assert!(
-                matches!(requests.try_recv(), Ok(Job::Thumbnail(3, page, _)) if page == expected)
+                matches!(requests.try_recv(), Ok(Job::Thumbnail(3, page, _, _)) if page == expected)
             );
         }
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -2721,15 +3327,15 @@ mod tests {
         clock.set(clock.get() + SCROLL_IDLE);
         update_timers_and_animations();
         assert!(
-            matches!(requests.try_recv(), Ok(Job::Thumbnail(3, index, _)) if index >= initial_ofd)
+            matches!(requests.try_recv(), Ok(Job::Thumbnail(3, index, _, _)) if index >= initial_ofd)
         );
         while let Ok(job) = requests.try_recv() {
-            assert!(matches!(job, Job::Thumbnail(3, index, _) if index >= initial_ofd));
+            assert!(matches!(job, Job::Thumbnail(3, index, _, _) if index >= initial_ofd));
         }
 
         window.invoke_document_opened(4, ratios(), false);
         browser.refresh();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(4, _, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(4, _, _, _))));
     }
 
     #[test]
@@ -2741,7 +3347,7 @@ mod tests {
         window.set_page_count(1);
         window.set_source_page_count(1);
         browser.refresh();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _))));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, _, _))));
         update_timers_and_animations();
 
         window.invoke_hover_thumbnail(0, true, 80.0, 200.0, ThumbnailBounds::default());
@@ -2778,7 +3384,7 @@ mod tests {
         let old = Image::from_rgb8(slint::SharedPixelBuffer::new(64, 90));
         let mut old_edge = 0;
         for index in 0..3 {
-            let Ok(Job::Thumbnail(1, page, edge)) = requests.try_recv() else {
+            let Ok(Job::Thumbnail(1, page, edge, _)) = requests.try_recv() else {
                 panic!("missing initial thumbnail")
             };
             assert_eq!(page, index);
@@ -2801,7 +3407,7 @@ mod tests {
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
         clock.set(SCROLL_IDLE);
         update_timers_and_animations();
-        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, edge)) if edge > old_edge));
+        assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, 0, edge, _)) if edge > old_edge));
         let sharper = Image::from_rgb8(slint::SharedPixelBuffer::new(320, 450));
         window.invoke_thumbnail_ready(1, 0, sharper, true, 30);
         assert_eq!(
@@ -2829,7 +3435,7 @@ mod tests {
 
         let portrait = Image::from_rgb8(slint::SharedPixelBuffer::new(200, 300));
         for index in 0..3 {
-            assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _)) if page == index));
+            assert!(matches!(requests.try_recv(), Ok(Job::Thumbnail(1, page, _, _)) if page == index));
             window.invoke_thumbnail_ready(1, index as i32, portrait.clone(), true, 10);
         }
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
@@ -2999,5 +3605,58 @@ mod tests {
             },
         );
         assert!(!window.get_preview_visible());
+    }
+
+    #[test]
+    fn first_screen_thumbnail_batch_logs_detailed_diagnostics_and_patches_paint_time() {
+        let (window, _clock) = test_window();
+        let (sender, requests) = channel();
+        let telemetry = Arc::new(ThumbTelemetry::default());
+        let diagnostics = Arc::new(Mutex::new(DiagnosticLog::default()));
+        let browser = Browser::connect_with_viewport(
+            &window,
+            sender,
+            Arc::default(),
+            Arc::clone(&telemetry),
+            Arc::clone(&diagnostics),
+        );
+        window.invoke_document_opened(1, [std::f32::consts::SQRT_2; 2].into(), true);
+        window.set_page_count(2);
+        window.set_source_page_count(2);
+        browser.refresh();
+
+        let img = Image::from_rgb8(SharedPixelBuffer::new(318, 448));
+        for index in 0..2 {
+            let Ok(Job::Thumbnail(1, page, _edge, enqueued_at)) = requests.try_recv() else {
+                panic!("expected thumbnail job for page {index}");
+            };
+            assert_eq!(page, index);
+            telemetry.record_tile_timing(thumbnails::TileTiming {
+                revision: 1,
+                source_index: index,
+                dpi: 54.0,
+                pixel_width: 318,
+                pixel_height: 448,
+                enqueued_at,
+                worker_start_at: enqueued_at,
+                worker_done_at: Instant::now(),
+                engine_dur: Duration::from_millis(120 + index as u64 * 30),
+                rgb8_dur: Duration::from_millis(2),
+            });
+            window.invoke_thumbnail_ready(1, index as i32, img.clone(), true, 122 + index as i32 * 30);
+        }
+
+        let report_before_paint = window.get_report();
+        assert!(report_before_paint.contains("缩略图批次（首屏，完成 2/2"));
+        assert!(report_before_paint.contains("从「加载中…」到完成"));
+        assert!(report_before_paint.contains("p1:"));
+        assert!(report_before_paint.contains("p2:"));
+        assert!(report_before_paint.contains("318×448@54dpi"));
+        assert!(window.get_thumbnail_report().contains("单页渲染中位"));
+
+        update_timers_and_animations();
+        let report_after_paint = window.get_report();
+        assert!(report_after_paint.contains("末帧绘制 "));
+        assert!(!report_after_paint.contains("末帧绘制 测量中…"));
     }
 }

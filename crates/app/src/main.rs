@@ -26,6 +26,7 @@ use document::{Document, PreviewMode, PreviewSize};
 use hayro::RenderCache;
 use ofd_subset::OfdExportMetadata;
 use pages::{format_ranges, ExportPage, Rotation};
+use report::DiagnosticLog;
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, Weak};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -45,13 +46,12 @@ const PREVIEW_CACHE_LIMIT: usize = 2;
 const PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 #[cfg(not(feature = "desktop"))]
 const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_LOG_LINES: usize = 120;
 const REPO_URL: &str = "https://github.com/specialhua/pdf-ofd-pages";
 
 enum Job {
     Open(PathBuf),
     Preview(i32, usize, PreviewSize, i32, Rotation, PreviewMode),
-    Thumbnail(i32, usize, u32),
+    Thumbnail(i32, usize, u32, Instant),
     Export(PathBuf, Vec<ExportPage>, ExportFormat),
 }
 
@@ -333,12 +333,15 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     let weak = window.as_weak();
     let active_revision = Arc::new(AtomicI32::new(0));
     let viewport = Arc::new(thumbnails::ViewportTracker::default());
+    let telemetry = Arc::new(thumbnails::ThumbTelemetry::default());
     let current_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let worker_dir = Arc::clone(&current_dir);
     let ofd_meta: Arc<Mutex<Option<OfdExportMetadata>>> = Arc::new(Mutex::new(None));
     let worker_ofd_meta = Arc::clone(&ofd_meta);
-    let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport);
+    let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport, &telemetry);
     let diagnostics = Arc::new(Mutex::new(DiagnosticLog::default()));
+    let worker_telemetry = Arc::clone(&telemetry);
+    let worker_diagnostics = Arc::clone(&diagnostics);
     {
         let diagnostics = Arc::clone(&diagnostics);
         let weak = weak.clone();
@@ -369,9 +372,10 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                     &mut revision,
                     &active_revision,
                     &thumbnail_pool,
+                    &worker_telemetry,
                     &receiver,
                     &weak,
-                    &diagnostics,
+                    &worker_diagnostics,
                     &worker_dir,
                     &worker_ofd_meta,
                 ) {
@@ -394,8 +398,9 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                         &mut revision,
                         &active_revision,
                         &thumbnail_pool,
+                        &worker_telemetry,
                         &weak,
-                        &diagnostics,
+                        &worker_diagnostics,
                         &worker_dir,
                         &worker_ofd_meta,
                         begin,
@@ -405,7 +410,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                 }
                 Job::Preview(request_revision, index, _size, hover_id, _rotation, _) => {
                     let error = "文档已切换".to_owned();
-                    let report = push_diagnostic(&diagnostics, error.clone());
+                    let report = push_diagnostic(&worker_diagnostics, error.clone());
                     let _ = weak.upgrade_in_event_loop(move |window| {
                         window.set_report(report.into());
                         window.invoke_preview_ready(
@@ -417,7 +422,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                         );
                     });
                 }
-                Job::Thumbnail(request_revision, index, _edge) => {
+                Job::Thumbnail(request_revision, index, _edge, _enqueued_at) => {
                     thumbnails::complete(&weak, request_revision, index, None, begin, false);
                 }
                 Job::Export(..) => {
@@ -431,7 +436,15 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
         }
     });
 
-    connect(&window, &sender, viewport, current_dir, ofd_meta);
+    connect(
+        &window,
+        &sender,
+        viewport,
+        telemetry,
+        diagnostics,
+        current_dir,
+        ofd_meta,
+    );
     #[cfg(target_os = "macos")]
     let _macos_open_guard = {
         let open_sender = sender.clone();
@@ -463,10 +476,18 @@ fn connect(
     window: &MainWindow,
     sender: &Sender<Job>,
     viewport: Arc<thumbnails::ViewportTracker>,
+    telemetry: Arc<thumbnails::ThumbTelemetry>,
+    diagnostics: Arc<Mutex<DiagnosticLog>>,
     current_dir: Arc<Mutex<Option<PathBuf>>>,
     ofd_meta: Arc<Mutex<Option<OfdExportMetadata>>>,
 ) {
-    let browser = browser::Browser::connect_with_viewport(window, sender.clone(), viewport);
+    let browser = browser::Browser::connect_with_viewport(
+        window,
+        sender.clone(),
+        viewport,
+        telemetry,
+        diagnostics,
+    );
     let pending_ofd_export: Rc<RefCell<Option<PendingOfdExport>>> = Rc::new(RefCell::new(None));
     let open = sender.clone();
     let weak = window.as_weak();
@@ -767,45 +788,6 @@ fn submit(window: &MainWindow, sender: &Sender<Job>, job: Job) {
     }
 }
 
-#[derive(Default)]
-struct DiagnosticLog {
-    environment: String,
-    entries: VecDeque<String>,
-}
-
-impl DiagnosticLog {
-    fn set_environment(&mut self, environment: String) {
-        self.environment = environment;
-    }
-
-    fn push(&mut self, entry: String) {
-        if self.entries.len() >= MAX_LOG_LINES {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(entry);
-    }
-
-    fn format(&self) -> String {
-        let mut text = String::new();
-        for (i, line) in self.entries.iter().enumerate() {
-            if i > 0 {
-                text.push('\n');
-            }
-            text.push_str(line);
-        }
-        let env = if self.environment.is_empty() {
-            "环境信息加载中…"
-        } else {
-            self.environment.as_str()
-        };
-        if text.is_empty() {
-            env.to_owned()
-        } else {
-            format!("{text}\n\n{env}")
-        }
-    }
-}
-
 fn push_diagnostic(diagnostics: &Mutex<DiagnosticLog>, entry: String) -> String {
     let mut log = diagnostics.lock().unwrap();
     log.push(entry);
@@ -881,6 +863,7 @@ fn open_document(
     revision: &mut i32,
     active_revision: &AtomicI32,
     thumbnail_pool: &thumbnails::Pool,
+    telemetry: &thumbnails::ThumbTelemetry,
     weak: &Weak<MainWindow>,
     diagnostics: &Mutex<DiagnosticLog>,
     current_dir: &Mutex<Option<PathBuf>>,
@@ -888,6 +871,7 @@ fn open_document(
     begin: Instant,
 ) -> Option<(Document, PathBuf)> {
     perf::log("open_job_received", &path.display().to_string());
+    let file_size = std::fs::metadata(&path).map(|m| m.len()).ok();
     match Document::open_timed(&path) {
         Ok((doc, timings)) => {
             if let Ok(mut guard) = current_dir.lock() {
@@ -899,6 +883,7 @@ fn open_document(
             let meta_t0 = Instant::now();
             let meta = doc.ofd_export_metadata();
             let meta_ms = meta_t0.elapsed().as_secs_f64() * 1000.0;
+            let ofd_profile = doc.ofd_package_profile();
             let stamped_pages: Vec<i32> = meta
                 .as_ref()
                 .map(|m| {
@@ -921,6 +906,13 @@ fn open_document(
             let ratios = doc.page_ratios();
             *revision = revision.wrapping_add(1);
             let current_rev = *revision;
+            if let Document::Ofd(session) = &doc {
+                session.enable_render_timing();
+                telemetry.set_ofd_session(current_rev, Some(Arc::clone(session)));
+            } else {
+                telemetry.set_ofd_session(current_rev, None);
+            }
+            telemetry.discard_stale(current_rev);
             perf::mark_open_started(current_rev, begin);
             perf::log(
                 "doc_open_done",
@@ -934,12 +926,44 @@ fn open_document(
             active_revision.store(current_rev, Ordering::Relaxed);
             thumbnail_pool.discard_stale(current_rev);
 
+            let size_label = file_size
+                .map(|b| format!("{}，", report::format_bytes(b)))
+                .unwrap_or_default();
+            let kind_label = if is_ofd { "OFD" } else { "PDF" };
+            let open_detail = if is_ofd {
+                format!(
+                    "打开耗时：{} ms（读包 {:.0} ms，建索引 {:.0} ms，签章元数据 {:.0} ms）",
+                    begin.elapsed().as_millis(),
+                    timings.open_io_ms,
+                    timings.pages_parse_ms,
+                    meta_ms,
+                )
+            } else {
+                format!("打开耗时：{} ms", begin.elapsed().as_millis())
+            };
+            let profile_line = ofd_profile
+                .map(|p| {
+                    let avg_xml = p
+                        .page_xml_total_bytes
+                        .checked_div(p.page_xml_count as u64)
+                        .unwrap_or(0);
+                    format!(
+                        "\nOFD 包特征：条目 {} 个（解压 {}），内嵌字体 {} 个（{}），图片 {} 个（{}），页面 XML 平均 {} / 最大 {}，签章页 {} 页",
+                        p.entry_count,
+                        report::format_bytes(p.unpacked_bytes),
+                        p.font_count,
+                        report::format_bytes(p.font_bytes),
+                        p.image_count,
+                        report::format_bytes(p.image_bytes),
+                        report::format_bytes(avg_xml),
+                        report::format_bytes(p.page_xml_max_bytes),
+                        stamped_pages.len(),
+                    )
+                })
+                .unwrap_or_default();
             let report = push_diagnostic(
                 diagnostics,
-                format!(
-                    "{name}\n打开 {count} 页：{} ms",
-                    begin.elapsed().as_millis()
-                ),
+                format!("{name}（{size_label}{count} 页，{kind_label}）\n{open_detail}{profile_line}"),
             );
             let _ = weak.upgrade_in_event_loop(move |window| {
                 window.invoke_document_opened(
@@ -991,6 +1015,7 @@ fn run_document_session(
     revision: &mut i32,
     active_revision: &AtomicI32,
     thumbnail_pool: &thumbnails::Pool,
+    telemetry: &thumbnails::ThumbTelemetry,
     receiver: &Receiver<Job>,
     weak: &Weak<MainWindow>,
     diagnostics: &Mutex<DiagnosticLog>,
@@ -1011,6 +1036,7 @@ fn run_document_session(
                     revision,
                     active_revision,
                     thumbnail_pool,
+                    telemetry,
                     weak,
                     diagnostics,
                     current_dir,
@@ -1022,30 +1048,83 @@ fn run_document_session(
             }
             Job::Preview(request_revision, index, size, hover_id, rotation, mode) => {
                 let page = if *revision == request_revision {
-                    preview(&mut previews, doc, index, size, rotation, mode)
+                    preview(&mut previews, doc, index, size, rotation, mode, telemetry)
                 } else {
                     Err("文档已切换".to_owned())
                 };
                 // 高分辨率大图渲染产生较大临时字形/光栅缓冲，渲染完即刻归还空闲页。
                 memory::trim();
-                let (report, error) = match &page {
-                    Ok(pixels) => (
-                        push_diagnostic(
-                            diagnostics,
+                let mode_label = match mode {
+                    PreviewMode::Hover => "悬停",
+                    PreviewMode::Detail => "放大",
+                };
+                let (report, error, image) = match page {
+                    Ok(out) => {
+                        let detail = if out.cache_hit {
                             format!(
-                                "预览第 {}/{} 页：{} ms，{}×{} px（可用 {}×{} px）",
+                                "预览第 {}/{} 页（{mode_label}，命中缓存）：{} ms，{}×{} px @{:.0}dpi（可用 {}×{} px）",
                                 index + 1,
                                 doc.page_count(),
                                 begin.elapsed().as_millis(),
-                                pixels.width(),
-                                pixels.height(),
+                                out.pixels.width(),
+                                out.pixels.height(),
+                                out.dpi,
                                 size.width,
                                 size.height,
-                            ),
-                        ),
-                        String::new(),
+                            )
+                        } else {
+                            let ofd_part = match out.ofd_timings {
+                                Some(t) => {
+                                    let sub = t.fontdb_clone
+                                        + t.embedded_fonts
+                                        + t.parse_tree
+                                        + t.rasterize;
+                                    let other_ms = (out.engine_dur.as_secs_f64() * 1000.0
+                                        - sub.as_secs_f64() * 1000.0)
+                                        .max(0.0);
+                                    format!(
+                                        " [svg/其它 {other_ms:.0}, fontdb {:.0}, 嵌字 {:.0}, 建树 {:.0}, 栅格 {:.0} | cache h={} m={} b={}]",
+                                        t.fontdb_clone.as_secs_f64() * 1000.0,
+                                        t.embedded_fonts.as_secs_f64() * 1000.0,
+                                        t.parse_tree.as_secs_f64() * 1000.0,
+                                        t.rasterize.as_secs_f64() * 1000.0,
+                                        t.hits,
+                                        t.misses,
+                                        t.bypasses,
+                                    )
+                                }
+                                None => String::new(),
+                            };
+                            let rot_part = if out.rotate_dur.as_millis() > 0 {
+                                format!("，旋转 {} ms", out.rotate_dur.as_millis())
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "预览第 {}/{} 页（{mode_label}）：{} ms（引擎 {} ms{ofd_part}，rgb8 {} ms{rot_part}），{}×{} px @{:.0}dpi（可用 {}×{} px）",
+                                index + 1,
+                                doc.page_count(),
+                                begin.elapsed().as_millis(),
+                                out.engine_dur.as_millis(),
+                                out.rgb8_dur.as_millis(),
+                                out.pixels.width(),
+                                out.pixels.height(),
+                                out.dpi,
+                                size.width,
+                                size.height,
+                            )
+                        };
+                        (
+                            push_diagnostic(diagnostics, detail),
+                            String::new(),
+                            Some(out.pixels),
+                        )
+                    }
+                    Err(error) => (
+                        push_diagnostic(diagnostics, error.clone()),
+                        error,
+                        None,
                     ),
-                    Err(error) => (push_diagnostic(diagnostics, error.clone()), error.clone()),
                 };
                 let _ = weak.upgrade_in_event_loop(move |window| {
                     window.set_report(report.into());
@@ -1053,12 +1132,12 @@ fn run_document_session(
                         request_revision,
                         index as i32,
                         hover_id,
-                        page.map(Image::from_rgb8).unwrap_or_default(),
+                        image.map(Image::from_rgb8).unwrap_or_default(),
                         error.into(),
                     );
                 });
             }
-            Job::Thumbnail(request_revision, index, edge) => {
+            Job::Thumbnail(request_revision, index, edge, enqueued_at) => {
                 if *revision == request_revision {
                     if let Ok(dpi) = doc.thumbnail_dpi(index, edge) {
                         let source = match doc {
@@ -1071,6 +1150,7 @@ fn run_document_session(
                                 index,
                                 source,
                                 dpi,
+                                enqueued_at,
                             })
                             .is_ok()
                         {
@@ -1122,6 +1202,16 @@ fn run_document_session(
     }
 }
 
+struct PreviewOutput {
+    pixels: SharedPixelBuffer<Rgb8Pixel>,
+    cache_hit: bool,
+    dpi: f32,
+    engine_dur: Duration,
+    rgb8_dur: Duration,
+    rotate_dur: Duration,
+    ofd_timings: Option<ofdrw::RenderTimings>,
+}
+
 fn preview(
     recent: &mut PreviewCache,
     doc: &Document,
@@ -1129,7 +1219,8 @@ fn preview(
     size: PreviewSize,
     rotation: Rotation,
     mode: PreviewMode,
-) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+    telemetry: &thumbnails::ThumbTelemetry,
+) -> Result<PreviewOutput, String> {
     let fitted_size = if rotation.swaps_axes() {
         PreviewSize {
             width: size.height,
@@ -1140,17 +1231,51 @@ fn preview(
     };
     let dpi = doc.fitted_dpi(index, fitted_size, mode)?;
     let key = (index, dpi.to_bits());
-    let base = if let Some(buffer) = recent.get(key) {
-        buffer
-    } else {
-        // 大图预览字形/轮廓体量大且跨页命中率低，使用局部 RenderCache 渲染完即刻释放。
-        let buffer = doc.render_rgb8(index, dpi, &RenderCache::new())?;
-        if mode == PreviewMode::Hover {
-            recent.insert(key, buffer.clone());
-        }
-        buffer
-    };
-    Ok(rotate_pixel_buffer(&base, rotation))
+    let (base, cache_hit, engine_dur, rgb8_dur, ofd_timings) =
+        if let Some(buffer) = recent.get(key) {
+            (buffer, true, Duration::ZERO, Duration::ZERO, None)
+        } else {
+            let isolated_ofd = matches!(doc, Document::Ofd(_))
+                && telemetry.active_workers() == 0
+                && !telemetry.has_active_batch();
+            if isolated_ofd {
+                if let Document::Ofd(session) = doc {
+                    let _ = session.take_render_timings();
+                }
+            }
+            // 大图预览字形/轮廓体量大且跨页命中率低，使用局部 RenderCache 渲染完即刻释放。
+            let rendered = doc.render_rgb8_timed(index, dpi, &RenderCache::new())?;
+            let ofd_timings = if isolated_ofd && telemetry.active_workers() == 0 {
+                match doc {
+                    Document::Ofd(session) => session.take_render_timings(),
+                    Document::Pdf(_) => None,
+                }
+            } else {
+                None
+            };
+            if mode == PreviewMode::Hover {
+                recent.insert(key, rendered.buffer.clone());
+            }
+            (
+                rendered.buffer,
+                false,
+                rendered.engine_dur,
+                rendered.rgb8_dur,
+                ofd_timings,
+            )
+        };
+    let t_rot = Instant::now();
+    let pixels = rotate_pixel_buffer(&base, rotation);
+    let rotate_dur = t_rot.elapsed();
+    Ok(PreviewOutput {
+        pixels,
+        cache_hit,
+        dpi,
+        engine_dur,
+        rgb8_dur,
+        rotate_dur,
+        ofd_timings,
+    })
 }
 
 fn rotate_pixel_buffer<T: Copy + Default>(

@@ -10,11 +10,34 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use std::time::{Duration, Instant};
+
 /// 不透明 RGBA 像素（供 `--selftest` 与测试输出 PNG 使用）
 pub struct PageImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// 渲染结果及其引擎耗时与 RGBA→RGB8 转换耗时拆分。
+pub struct RenderedRgb8 {
+    pub buffer: SharedPixelBuffer<Rgb8Pixel>,
+    pub engine_dur: Duration,
+    pub rgb8_dur: Duration,
+}
+
+/// OFD 包轻量结构特征（纯内存条目统计，用于诊断不同 OFD 缩略图耗时差异）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfdPackageProfile {
+    pub entry_count: usize,
+    pub unpacked_bytes: u64,
+    pub font_count: usize,
+    pub font_bytes: u64,
+    pub image_count: usize,
+    pub image_bytes: u64,
+    pub page_xml_count: usize,
+    pub page_xml_total_bytes: u64,
+    pub page_xml_max_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +149,13 @@ impl Document {
         }
     }
 
+    pub fn ofd_package_profile(&self) -> Option<OfdPackageProfile> {
+        let Self::Ofd(session) = self else {
+            return None;
+        };
+        Some(inspect_ofd_package(session))
+    }
+
     #[cfg(test)]
     pub fn thumbnail(&self, index: usize, edge: u32) -> Result<PageImage, String> {
         self.render(index, self.thumbnail_dpi(index, edge)?)
@@ -230,9 +260,19 @@ impl Document {
         dpi: f32,
         cache: &RenderCache<'a>,
     ) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+        self.render_rgb8_timed(index, dpi, cache)
+            .map(|rendered| rendered.buffer)
+    }
+
+    pub fn render_rgb8_timed<'a>(
+        &'a self,
+        index: usize,
+        dpi: f32,
+        cache: &RenderCache<'a>,
+    ) -> Result<RenderedRgb8, String> {
         match self {
-            Self::Pdf(pdf) => render_pdf_rgb8(pdf, index, dpi, cache),
-            Self::Ofd(session) => render_ofd_rgb8(session, index, dpi),
+            Self::Pdf(pdf) => render_pdf_rgb8_timed(pdf, index, dpi, cache),
+            Self::Ofd(session) => render_ofd_rgb8_timed(session, index, dpi),
         }
     }
 
@@ -274,14 +314,15 @@ pub fn render_pdf(pdf: &Pdf, index: usize, dpi: f32) -> Result<PageImage, String
     })
 }
 
-pub fn render_pdf_rgb8<'a>(
+pub fn render_pdf_rgb8_timed<'a>(
     pdf: &'a Pdf,
     index: usize,
     dpi: f32,
     cache: &RenderCache<'a>,
-) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+) -> Result<RenderedRgb8, String> {
     let page = pdf.pages().get(index).ok_or("页码超出范围")?;
     let scale = dpi / 72.0;
+    let t0 = Instant::now();
     let pixmap = hayro::render(
         page,
         cache,
@@ -293,11 +334,19 @@ pub fn render_pdf_rgb8<'a>(
             bg_color: WHITE,
         },
     );
-    Ok(rgba_slice_to_rgb8_buffer(
+    let engine_dur = t0.elapsed();
+    let t1 = Instant::now();
+    let buffer = rgba_slice_to_rgb8_buffer(
         pixmap.data_as_u8_slice(),
         pixmap.width().into(),
         pixmap.height().into(),
-    ))
+    );
+    let rgb8_dur = t1.elapsed();
+    Ok(RenderedRgb8 {
+        buffer,
+        engine_dur,
+        rgb8_dur,
+    })
 }
 
 pub fn render_ofd(
@@ -316,19 +365,75 @@ pub fn render_ofd(
     })
 }
 
-pub fn render_ofd_rgb8(
+pub fn render_ofd_rgb8_timed(
     session: &ofdrw::OfdRenderSession,
     index: usize,
     dpi: f32,
-) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
+) -> Result<RenderedRgb8, String> {
+    let t0 = Instant::now();
     let page = session
         .page_rgba(index, dpi.into())
         .map_err(|e| format!("OFD 渲染失败：{e}"))?;
-    Ok(rgba_slice_to_rgb8_buffer(
-        &page.pixels,
-        page.width,
-        page.height,
-    ))
+    let engine_dur = t0.elapsed();
+    let t1 = Instant::now();
+    let buffer = rgba_slice_to_rgb8_buffer(&page.pixels, page.width, page.height);
+    let rgb8_dur = t1.elapsed();
+    Ok(RenderedRgb8 {
+        buffer,
+        engine_dur,
+        rgb8_dur,
+    })
+}
+
+fn inspect_ofd_package(session: &ofdrw::OfdRenderSession) -> OfdPackageProfile {
+    let doc = session.document();
+    let mut profile = OfdPackageProfile::default();
+    for name in doc.entry_names() {
+        profile.entry_count += 1;
+        let len = doc
+            .entry(name)
+            .ok()
+            .flatten()
+            .map_or(0u64, |bytes| bytes.len() as u64);
+        profile.unpacked_bytes = profile.unpacked_bytes.saturating_add(len);
+        if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
+            let ext = ext.to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "ttf" | "otf" | "ttc" | "cff" | "woff" | "woff2" | "pfb" | "pfa"
+            ) {
+                profile.font_count += 1;
+                profile.font_bytes = profile.font_bytes.saturating_add(len);
+            } else if matches!(
+                ext.as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "jb2"
+                    | "jbig2"
+                    | "tif"
+                    | "tiff"
+                    | "bmp"
+                    | "gif"
+                    | "webp"
+                    | "svg"
+                    | "jp2"
+                    | "j2k"
+            ) {
+                profile.image_count += 1;
+                profile.image_bytes = profile.image_bytes.saturating_add(len);
+            }
+        }
+    }
+    for page in session.pages() {
+        if let Ok(Some(bytes)) = doc.entry(&page.path) {
+            let len = bytes.len() as u64;
+            profile.page_xml_count += 1;
+            profile.page_xml_total_bytes = profile.page_xml_total_bytes.saturating_add(len);
+            profile.page_xml_max_bytes = profile.page_xml_max_bytes.max(len);
+        }
+    }
+    profile
 }
 
 fn rgba_slice_to_rgb8_buffer(
