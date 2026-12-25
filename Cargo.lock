@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-ofd-pages"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "fontdb",
  "fontique",
