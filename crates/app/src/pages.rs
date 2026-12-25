@@ -287,7 +287,7 @@ impl PageList {
     /// 单纯移除页面不会让后续页都变成「已调序」。
     pub fn reordered_flags(&self) -> Vec<bool> {
         let n = self.entries.len();
-        if n <= 1 {
+        if self.entries.windows(2).all(|w| w[0].source_index < w[1].source_index) {
             return vec![false; n];
         }
         let mut tails: Vec<usize> = Vec::with_capacity(n);

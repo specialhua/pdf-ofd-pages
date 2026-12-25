@@ -3,8 +3,24 @@ use std::ops::Range;
 // 单列上下各 6px，页码和操作区 30px。
 const READING_ROW_EXTRA: f32 = 42.0;
 
+/// index 是插入点之前的页数（0..=页数）。同一位置可以画在上行末尾或下行开头。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Insertion {
+    pub index: usize,
+    pub row: usize,
+}
+
+impl Insertion {
+    /// 只有移动已有页才要扣除源页。放回原处不产生操作。
+    pub fn move_destination(self, from: usize) -> Option<usize> {
+        let dest = self.index - usize::from(from < self.index);
+        (dest != from).then_some(dest)
+    }
+}
+
 pub struct Grid {
     columns: usize,
+    count: usize,
     paper_width: f32,
     view_height: f32,
     rows: Vec<f32>,
@@ -30,6 +46,7 @@ impl Grid {
         }
         Self {
             columns,
+            count: ratios.len(),
             paper_width,
             view_height,
             rows,
@@ -89,32 +106,53 @@ impl Grid {
         (width, (width * ratio.clamp(0.08, 4.0)).max(12.0))
     }
 
-    /// 根据滚动内容坐标 `(rel_x, content_y)` 命中目标卡片槽位及是否落在右半侧。
-    pub fn hit_test(
-        &self,
-        rel_x: f32,
-        content_y: f32,
-        col_width: f32,
-        count: usize,
-    ) -> Option<(usize, bool)> {
-        if count == 0 || self.rows.len() < 2 || col_width <= 0.0 {
+    /// 在未动画的布局上命中，坐标相对滚动内容。越过中线 5px 后才切换方向。
+    pub fn insertion_at(&self, x: f32, y: f32, previous: Option<Insertion>) -> Option<Insertion> {
+        if self.count == 0 {
             return None;
         }
-        let num_rows = self.rows.len() - 1;
         let row = self
             .rows
-            .partition_point(|&offset| offset <= content_y.max(0.0))
+            .partition_point(|&top| top <= y)
             .saturating_sub(1)
-            .min(num_rows - 1);
-        let col_f = (rel_x / col_width).clamp(0.0, self.columns as f32 - 0.001);
-        let col = (col_f.floor() as usize).min(self.columns - 1);
-        let raw = row * self.columns + col;
-        if raw >= count {
-            Some((count - 1, true))
-        } else {
-            let local_x = rel_x - (col as f32) * col_width;
-            Some((raw, local_x >= col_width * 0.5))
+            .min(self.row_paper_heights.len() - 1);
+        if y >= self.height() {
+            return Some(Insertion {
+                index: self.count,
+                row,
+            });
         }
+        let start = row * self.columns;
+        let (slot, delta) = if self.columns == 1 {
+            let middle = self.rows[row] + 6.0 + self.row_paper_heights[row] / 2.0;
+            (start, y - middle)
+        } else {
+            let width = self.paper_width + 8.0;
+            let col = ((x / width).floor() as usize).min(self.columns - 1);
+            (start + col, x - (col as f32 + 0.5) * width)
+        };
+        let index = match previous {
+            Some(old) if delta.abs() < 5.0 && (old.index == slot || old.index == slot + 1) => {
+                old.index
+            }
+            _ => slot + usize::from(delta >= 0.0),
+        };
+        Some(Insertion {
+            index: index.min(self.count),
+            row,
+        })
+    }
+
+    /// 提示中心（内容坐标）。单列页面共享上下边界，多列只撑开鼠标所在行。
+    pub fn insertion_center(&self, gap: Insertion) -> (f32, f32) {
+        if self.columns == 1 {
+            return ((self.paper_width + 8.0) / 2.0, self.rows[gap.index]);
+        }
+        let col = gap.index - gap.row * self.columns;
+        (
+            col as f32 * (self.paper_width + 8.0),
+            self.rows[gap.row] + 4.0 + self.row_paper_heights[gap.row] / 2.0,
+        )
     }
 }
 
@@ -146,8 +184,36 @@ mod tests {
         assert_eq!(narrow.row_paper_height(1), 140.0);
         assert_eq!(wide.top(1), 322.0);
         assert_eq!(narrow.visible(180.0, 50.0, ratios.len()), 2..3);
-        assert_eq!(narrow.hit_test(20.0, 10.0, 108.0, 3), Some((0, false)));
-        assert_eq!(narrow.hit_test(90.0, 10.0, 108.0, 3), Some((0, true)));
-        assert_eq!(narrow.hit_test(190.0, 200.0, 108.0, 3), Some((2, true)));
+    }
+
+    #[test]
+    fn shared_gap_at_row_wrap_and_partial_last_row() {
+        let grid = Grid::new(3, 100.0, 400.0, &[1.0; 5]);
+        let end = grid.insertion_at(320.0, 55.0, None).unwrap();
+        let start = grid.insertion_at(5.0, 160.0, Some(end)).unwrap();
+        assert_eq!(end, Insertion { index: 3, row: 0 });
+        assert_eq!(start, Insertion { index: 3, row: 1 });
+        assert_eq!(grid.insertion_center(end), (324.0, 54.0));
+        assert_eq!(grid.insertion_center(start), (0.0, 192.0));
+        assert_eq!(grid.insertion_at(300.0, 160.0, None).unwrap().index, 5);
+        assert_eq!(grid.insertion_at(1.0, 1.0, None).unwrap().index, 0);
+        assert_eq!(grid.insertion_at(1.0, 310.0, None).unwrap().index, 5);
+        assert_eq!(end.move_destination(0), Some(2));
+        assert_eq!(end.move_destination(4), Some(3));
+        assert_eq!(end.move_destination(2), None);
+        assert_eq!(end.move_destination(3), None);
+    }
+
+    #[test]
+    fn vertical_insertion_ignores_x_and_resists_midpoint_jitter() {
+        let grid = Grid::new(1, 800.0, 642.0, &[1.5, 0.5]);
+        let above = grid.insertion_at(790.0, 300.0, None).unwrap();
+        assert_eq!(above.index, 0);
+        assert_eq!(grid.insertion_at(5.0, 309.0, Some(above)), Some(above));
+        let below = grid.insertion_at(5.0, 315.0, Some(above)).unwrap();
+        assert_eq!(below.index, 1);
+        assert_eq!(grid.insertion_center(below).1, 642.0);
+        assert_eq!(grid.insertion_at(5.0, 646.0, None).unwrap().index, 1);
+        assert_eq!(grid.insertion_at(5.0, 1060.0, None).unwrap().index, 2);
     }
 }

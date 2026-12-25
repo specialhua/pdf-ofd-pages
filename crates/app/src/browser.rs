@@ -6,14 +6,14 @@
 
 use crate::{
     document::{PreviewMode, PreviewSize},
-    grid::Grid,
+    grid::{Grid, Insertion},
     pages::{format_ranges, ExportPage, ExportScope, PageList, Rotation},
     report::DiagnosticLog,
     screen_preview::{PreviewAction, Screen, ScreenPreviewHost},
     thumb_codec::CompressedRgb,
     thumbnails::{self, ThumbTelemetry, ViewportTracker},
 };
-use crate::{DetailWindow, Job, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds};
+use crate::{DetailWindow, InsertionGuide, Job, Landing, MainWindow, RemovedPage, Thumbnail, ThumbnailBounds, TileMotion};
 use slint::winit_030::{
     winit::{
         event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -528,10 +528,12 @@ struct Anchor {
     paper: [f32; 4],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 struct DragState {
     from: usize,
-    target: Option<(usize, bool)>,
+    target: Option<Insertion>,
+    x: f32,
+    y: f32,
 }
 
 #[derive(Default)]
@@ -554,6 +556,8 @@ struct State {
     export_only: bool,
     /// 网格位置 -> `pages.entries` 下标。未筛选时为恒等映射。
     view: Vec<usize>,
+    reordered: Vec<bool>,
+    show_all_sources: bool,
     /// 含电子签章外观的源页索引（0-based）。
     stamped_sources: HashSet<usize>,
 }
@@ -561,6 +565,8 @@ struct State {
 impl State {
     /// 按当前页序与选择重建网格映射；映射变化时作废布局。
     fn sync_view(&mut self) {
+        self.show_all_sources =
+            self.export_only && self.pages.export_scope() == ExportScope::Selected;
         let view = if self.export_only {
             let slots = self.pages.export_slots();
             if slots.is_empty() {
@@ -643,6 +649,11 @@ pub struct Browser {
     dismiss_timer: Timer,
     hover_timer: Timer,
     scroll_timer: Timer,
+    edge_timer: Timer,
+    landing_timer: Timer,
+    landing_scroll: Cell<f32>,
+    scroll_samples: RefCell<crate::perf::ScrollSamples>,
+    scroll_report_timer: Timer,
 }
 
 impl Browser {
@@ -697,13 +708,22 @@ impl Browser {
             dismiss_timer: Timer::default(),
             hover_timer: Timer::default(),
             scroll_timer: Timer::default(),
+            edge_timer: Timer::default(),
+            landing_timer: Timer::default(),
+            landing_scroll: Cell::default(),
+            scroll_samples: RefCell::default(),
+            scroll_report_timer: Timer::default(),
         });
 
         let view = Rc::clone(&browser);
         window.on_document_opened(move |revision, ratios, is_ofd| {
             view.cancel_preview();
             view.blocked_hover.set(None);
+            view.stop_landing();
             view.scroll_timer.stop();
+            view.scroll_report_timer.stop();
+            view.scroll_samples.take();
+            view.clear_drag_ui();
             let mut state = view.state.borrow_mut();
             state.revision = revision;
             state.pages = PageList::new(ratios.row_count());
@@ -712,6 +732,7 @@ impl Browser {
             state.drag = None;
             state.export_only = false;
             state.view.clear();
+            state.reordered.clear();
             state.stamped_sources.clear();
             state.is_ofd = is_ofd;
             state.cache.clear();
@@ -768,7 +789,10 @@ impl Browser {
         });
 
         let view = Rc::clone(&browser);
-        window.on_grid_moved(move || view.grid_moved());
+        window.on_grid_moved(move || view.grid_moved(false));
+
+        let view = Rc::clone(&browser);
+        window.on_grid_scrolled(move || view.grid_moved(true));
 
         let view = Rc::clone(&browser);
         window.on_hover_thumbnail(move |position, inside, x, y, paper| {
@@ -838,11 +862,74 @@ impl Browser {
         window.on_zoom_step(zoom_step);
         window.on_zoom_changed(move || view.schedule_detail());
 
+        // macOS 可能通过 DisplayLink 直接绘制，不经过 RedrawRequested。
+        let view = Rc::downgrade(&browser);
+        let _ = window.window().set_rendering_notifier(move |stage, _| {
+            if matches!(stage, slint::RenderingState::AfterRendering) {
+                if let Some(view) = view.upgrade() {
+                    view.scroll_samples.borrow_mut().record_redraw();
+                }
+            }
+        });
+
         let view = Rc::downgrade(&browser);
         window.window().on_winit_window_event(move |_, event| {
             let Some(view) = view.upgrade() else {
                 return EventResult::Propagate;
             };
+            if view.landing_timer.running()
+                && matches!(
+                    event,
+                    WindowEvent::MouseWheel { .. }
+                        | WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            ..
+                        }
+                        | WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::Resized(_)
+                        | WindowEvent::Focused(false)
+                )
+            {
+                view.stop_landing();
+            }
+            // 拖动开始后由窗口处理输入，源 PageTile 可能已随滚动回收。
+            if view.state.borrow().drag.is_some() {
+                match event {
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        if let Some(window) = view.window.upgrade() {
+                            let dy = match delta {
+                                MouseScrollDelta::LineDelta(_, y) => y * 60.0,
+                                MouseScrollDelta::PixelDelta(p) => {
+                                    p.to_logical::<f32>(window.window().scale_factor() as f64).y
+                                }
+                            };
+                            view.scroll_drag(-dy);
+                        }
+                        return EventResult::PreventDefault;
+                    }
+                    WindowEvent::MouseInput {
+                        button: MouseButton::Left,
+                        state: ElementState::Released,
+                        ..
+                    } => {
+                        // 继续将 release 交给 Slint，以解除原 TouchArea 的按下状态。
+                        view.finish_drag(true);
+                        return EventResult::Propagate;
+                    }
+                    WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                        if event.logical_key == Key::Named(NamedKey::Escape) {
+                            view.finish_drag(false);
+                        }
+                        return EventResult::PreventDefault;
+                    }
+                    WindowEvent::Focused(false) | WindowEvent::DroppedFile(_) => {
+                        view.finish_drag(false)
+                    }
+                    WindowEvent::CursorLeft { .. } => view.finish_drag(false),
+                    WindowEvent::MouseInput { .. } => return EventResult::PreventDefault,
+                    _ => {}
+                }
+            }
             match event {
                 WindowEvent::KeyboardInput {
                     event,
@@ -874,6 +961,9 @@ impl Browser {
                     if let Some(window) = view.window.upgrade() {
                         let p = position.to_logical::<f32>(window.window().scale_factor() as f64);
                         view.main_cursor.set(Some((p.x, p.y)));
+                        if view.state.borrow().drag.is_some() {
+                            view.drag_to(p.x, p.y);
+                        }
                         if view.detail.get().is_some() {
                             view.detail_cursor.set(Some((p.x, p.y)));
                         }
@@ -908,11 +998,6 @@ impl Browser {
                 }
                 WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
-                        if view.state.borrow().drag.is_some() {
-                            view.state.borrow_mut().drag = None;
-                            view.refresh();
-                            return EventResult::PreventDefault;
-                        }
                         if view.hovered.get().is_some() {
                             view.dismiss_preview();
                             return EventResult::PreventDefault;
@@ -1308,89 +1393,25 @@ impl Browser {
         });
 
         let view = Rc::clone(&browser);
-        window.on_drag_start(move |slot| {
-            view.cancel_preview();
-            let mut state = view.state.borrow_mut();
-            let slot = slot as usize;
-            if slot < state.view.len() {
-                state.drag = Some(DragState {
-                    from: slot,
-                    target: None,
-                });
-            }
-            drop(state);
-            view.refresh();
-        });
-
-        let view = Rc::clone(&browser);
-        window.on_drag_move(move |slot, mouse_x, mouse_y| {
+        window.on_drag_start(move |slot, x, y| {
+            view.stop_landing();
+            view.flush_scroll_report();
             let Some(window) = view.window.upgrade() else {
                 return;
             };
-            let rel_x = mouse_x - window.get_grid_origin_x();
-            let content_y = (mouse_y - window.get_grid_origin_y()) + window.get_grid_scroll_top();
-            let col_width = window.get_grid_column_width();
-            let changed = {
-                let mut state = view.state.borrow_mut();
-                let count = state.view.len();
-                let hit = state
-                    .grid
-                    .as_ref()
-                    .and_then(|g| g.hit_test(rel_x, content_y, col_width, count));
-                let drag = state.drag.get_or_insert(DragState {
-                    from: slot as usize,
-                    target: None,
-                });
-                let filtered = hit.filter(|&(target, after)| {
-                    drop_destination(drag.from, target, after, count) != drag.from
-                });
-                if drag.target != filtered {
-                    drag.target = filtered;
-                    true
-                } else {
-                    false
-                }
+            let Some(tile) = view.tiles.iter().find(|tile| tile.index == slot) else {
+                return;
             };
-            if changed {
-                view.refresh();
-            }
-        });
-
-        let view = Rc::clone(&browser);
-        window.on_drag_end(move |slot| {
-            let moved = {
-                let mut state = view.state.borrow_mut();
-                let drag = state.drag.take();
-                if slot < 0 {
-                    None
-                } else if let Some(DragState {
-                    from,
-                    target: Some((target, after)),
-                }) = drag
-                {
-                    // 拖拽在网格位置上进行，落点映射回完整页序；筛选视图下同样成立。
-                    let count = state.view.len();
-                    let dest = drop_destination(from, target, after, count);
-                    match (state.entry_slot(from), state.entry_slot(dest)) {
-                        (Some(entry_from), Some(entry_dest)) => state
-                            .pages
-                            .move_page(entry_from, entry_dest)
-                            .then_some((from, dest)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((from, dest)) = moved {
-                view.layout_mutated(&format!(
-                    "已将第 {} 页移至第 {} 位",
-                    from + 1,
-                    dest + 1
-                ));
-            } else {
-                view.refresh();
-            }
+            view.cancel_preview();
+            view.state.borrow_mut().drag = Some(DragState {
+                from: slot as usize,
+                target: None,
+                x,
+                y,
+            });
+            window.set_drag_image(tile.image);
+            window.set_drag_page(slot + 1);
+            view.drag_to(x, y);
         });
 
         let view = Rc::clone(&browser);
@@ -1512,7 +1533,13 @@ impl Browser {
     }
 
     fn layout_mutated(&self, status: &str) {
-        self.state.borrow_mut().grid = None;
+        self.stop_landing();
+        self.flush_scroll_report();
+        {
+            let mut state = self.state.borrow_mut();
+            state.grid = None;
+            state.reordered = state.pages.reordered_flags();
+        }
         if let Some(window) = self.window.upgrade() {
             self.sync_page_meta(&window);
             window.set_status_error(false);
@@ -1585,13 +1612,241 @@ impl Browser {
         (ranges.chars().count() <= 40).then_some(ranges)
     }
 
-    fn grid_moved(self: &Rc<Self>) {
+    fn drag_to(self: &Rc<Self>, x: f32, y: f32) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let left = x - window.get_grid_origin_x();
+        let top = y - window.get_grid_origin_y();
+        let height = window.get_grid_view_height();
+        let inside =
+            (0.0..window.get_grid_view_width()).contains(&left) && (0.0..height).contains(&top);
+        let mut state = self.state.borrow_mut();
+        let Some(mut drag) = state.drag else { return };
+        drag.x = x;
+        drag.y = y;
+        let grid = state.grid.as_ref();
+        drag.target = grid.filter(|_| inside).and_then(|grid| {
+            grid.insertion_at(left, top + window.get_grid_scroll_top(), drag.target)
+        });
+        let guide = drag.target.and_then(|gap| {
+            gap.move_destination(drag.from)?;
+            let (x, y) = grid?.insertion_center(gap);
+            Some(InsertionGuide {
+                active: true,
+                index: gap.index as i32,
+                row: gap.row as i32,
+                x,
+                y,
+                icon: "move-page".into(),
+                label: "移至此处".into(),
+            })
+        });
+        state.drag = Some(drag);
+        drop(state);
+        window.set_drag_x(x);
+        window.set_drag_y(y);
+        window.set_gap(guide.unwrap_or_default());
+
+        let speed = if inside {
+            edge_scroll_step(top, height)
+        } else {
+            0.0
+        };
+        if speed == 0.0 {
+            self.edge_timer.stop();
+        } else if !self.edge_timer.running() {
+            let weak = Rc::downgrade(self);
+            self.edge_timer
+                .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                    let Some(view) = weak.upgrade() else { return };
+                    let Some(window) = view.window.upgrade() else {
+                        return;
+                    };
+                    let drag = view.state.borrow().drag;
+                    if let Some(drag) = drag {
+                        let y = drag.y - window.get_grid_origin_y();
+                        view.scroll_drag(edge_scroll_step(y, window.get_grid_view_height()));
+                    } else {
+                        view.edge_timer.stop();
+                    }
+                });
+        }
+    }
+
+    fn scroll_drag(&self, delta: f32) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let max = (window.get_grid_content_height() - window.get_grid_view_height()).max(0.0);
+        let top = window.get_grid_scroll_top();
+        let next = (top + delta).clamp(0.0, max);
+        if next != top {
+            window.invoke_scroll_thumbnail_grid(next);
+        } else {
+            self.edge_timer.stop();
+        }
+    }
+
+    fn clear_drag_ui(&self) {
+        self.edge_timer.stop();
+        if let Some(window) = self.window.upgrade() {
+            window.set_gap(InsertionGuide::default());
+            window.set_drag_page(0);
+            window.set_drag_image(Image::default());
+        }
+    }
+
+    fn finish_drag(self: &Rc<Self>, commit: bool) {
+        // 最后一次滚轮事件可能还没触发 Slint 的 changed 回调。
+        let drag = self.state.borrow().drag;
+        if let Some(drag) = drag.filter(|_| commit) {
+            self.drag_to(drag.x, drag.y);
+        }
+        let moved = {
+            let mut state = self.state.borrow_mut();
+            state.drag.take().filter(|_| commit).and_then(|drag| {
+                let dest = drag.target?.move_destination(drag.from)?;
+                let from = state.entry_slot(drag.from)?;
+                let to = state.entry_slot(dest)?;
+                state.pages.move_page(from, to).then_some((drag.from, dest))
+            })
+        };
+        let (Some((from, dest)), Some(window)) = (moved, self.window.upgrade()) else {
+            self.clear_drag_ui();
+            return;
+        };
+        // 数据已提交，但 Slint 模型仍是旧布局。只保存可见页，以原页身份配对。
+        let old: HashMap<_, _> = self
+            .tiles
+            .iter()
+            .map(|tile| {
+                (
+                    tile.source_page,
+                    (tile.index, window.invoke_grid_paper_bounds(tile)),
+                )
+            })
+            .collect();
+        let landing = Landing {
+            active: true,
+            index: dest as i32,
+            image: window.get_drag_image(),
+            start_x: window.get_ghost_x() + 4.0,
+            start_y: window.get_ghost_y() + 4.0,
+            guide: window.get_gap(),
+            ..Default::default()
+        };
+        self.clear_drag_ui();
+        self.layout_mutated(&format!("已将第 {} 页移至第 {} 位", from + 1, dest + 1));
+        self.start_landing(&window, old, landing);
+    }
+
+    fn stop_landing(&self) {
+        if self.landing_timer.running() {
+            self.landing_timer.stop();
+            if let Some(window) = self.window.upgrade() {
+                window.set_landing(Landing::default());
+            }
+        }
+    }
+
+    fn start_landing(
+        self: &Rc<Self>,
+        window: &MainWindow,
+        old: HashMap<i32, (i32, ThumbnailBounds)>,
+        mut landing: Landing,
+    ) {
+        // 在行首/行尾或整页阅读的屏幕边缘释放时，可能看不到新槽位。
+        // 仅滚动让新页露出至少三分之一，避免把正在阅读的位置直接拉到顶端。
+        let dest = landing.index as usize;
+        let height = window.get_grid_view_height();
+        let scroll = window.get_grid_scroll_top();
+        let next = {
+            let state = self.state.borrow();
+            let Some(grid) = &state.grid else { return };
+            if dest >= state.view.len() || height <= 0.0 {
+                return;
+            }
+            let top = grid.top(dest);
+            let h = grid.row_paper_height(dest);
+            let margin = height.min(h) / 3.0;
+            scroll
+                .clamp(top + margin - height, top + h - margin)
+                .clamp(0.0, (grid.height() - height).max(0.0))
+        };
+        if (next - scroll).abs() > 0.5 {
+            window.invoke_scroll_thumbnail_grid(next);
+            self.refresh();
+            landing.guide.active = false;
+        }
+        let Some(target) = self.tiles.iter().find(|t| t.index == landing.index) else {
+            return;
+        };
+        if landing.image.size().width == 0 {
+            landing.image = target.image.clone();
+        }
+        if landing.image.size().width == 0 {
+            return;
+        }
+        landing.paper = window.invoke_grid_paper_bounds(target);
+        let cols = window.get_grid_columns().max(1);
+        let mut motions = Vec::with_capacity(self.tiles.row_count());
+        for tile in self.tiles.iter() {
+            let mut motion = TileMotion::default();
+            if tile.index != landing.index {
+                if let Some((index, before)) = old.get(&tile.source_page) {
+                    let same_row = *index / cols == tile.index / cols;
+                    let after = window.invoke_grid_paper_bounds(tile);
+                    let dy = before.top - after.top;
+                    if cols > 1 && same_row {
+                        motion.dx = before.left - after.left;
+                        motion.dy = dy.clamp(-32.0, 32.0);
+                    } else {
+                        motion.dy = dy.clamp(-22.0, 22.0);
+                        motion.fade = cols > 1 && !same_row;
+                    }
+                } else {
+                    motion.fade = true;
+                }
+            }
+            motions.push(motion);
+        }
+        landing.motions = Rc::new(VecModel::from(motions)).into();
+        self.landing_scroll.set(window.get_grid_scroll_top());
+        window.invoke_begin_landing();
+        window.set_landing(landing);
+        let weak = window.as_weak();
+        self.landing_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(600),
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    window.set_landing(Landing::default());
+                }
+            },
+        );
+    }
+
+    fn grid_moved(self: &Rc<Self>, scrolling: bool) {
+        let started = Instant::now();
+        if self.landing_timer.running()
+            && (!scrolling
+                || self
+                    .window
+                    .upgrade()
+                    .is_some_and(|w| w.get_grid_scroll_top() != self.landing_scroll.get()))
+        {
+            self.stop_landing();
+        }
         self.cancel_preview();
         self.blocked_hover.set(None);
         let debounce = {
             let mut state = self.state.borrow_mut();
             let debounce = state.is_ofd
-                || self.window.upgrade().is_some_and(|w| w.get_grid_columns() == 1);
+                || self
+                    .window
+                    .upgrade()
+                    .is_some_and(|w| w.get_grid_columns() == 1);
             if debounce {
                 state.last_scroll_at.get_or_insert_with(Instant::now);
             }
@@ -1606,7 +1861,63 @@ impl Browser {
                     }
                 });
         }
-        let _ = self.refresh();
+        // Slint 自行平移滚动内容。只有可见槽位改变才重建模型，补图和布局变化仍强制刷新。
+        let skip = scrolling
+            && self.window.upgrade().is_some_and(|window| {
+                let state = self.state.borrow();
+                state.grid.as_ref().is_some_and(|grid| {
+                    let range = grid.visible(
+                        window.get_grid_scroll_top(),
+                        window.get_grid_view_height(),
+                        state.view.len(),
+                    );
+                    !range.is_empty()
+                        && range.len() == self.tiles.row_count()
+                        && self
+                            .tiles
+                            .row_data(0)
+                            .is_some_and(|tile| tile.index as usize == range.start)
+                })
+            });
+        if !skip {
+            self.refresh();
+        }
+        let drag = self.state.borrow().drag;
+        if let Some(drag) = drag {
+            self.drag_to(drag.x, drag.y);
+        }
+        if scrolling && drag.is_none() {
+            self.scroll_samples
+                .borrow_mut()
+                .record_scroll(started.elapsed(), skip);
+            let weak = Rc::downgrade(self);
+            self.scroll_report_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(180),
+                move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.flush_scroll_report();
+                    }
+                },
+            );
+        }
+    }
+
+    fn flush_scroll_report(&self) {
+        self.scroll_report_timer.stop();
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let samples = self.scroll_samples.take();
+        let reordered = self.state.borrow().reordered.contains(&true);
+        if let Some(line) = samples.summary(window.get_grid_columns(), reordered) {
+            let report = {
+                let mut log = self.diagnostics.lock().unwrap();
+                log.push(line);
+                log.format()
+            };
+            window.set_report(report.into());
+        }
     }
 
     // 按下与松开可能分属主窗和精确预览窗，只在按下时切换。
@@ -2326,7 +2637,6 @@ impl Browser {
         let win_size = window.window().size();
         let (thumbnails, content_height, scroll_target, outcome) = {
             let mut state = self.state.borrow_mut();
-            state.sync_view();
             let total = state.view.len();
             let columns = window.get_grid_columns().max(1) as usize;
             let paper_width = window.get_paper_width().max(1.0);
@@ -2367,10 +2677,7 @@ impl Browser {
             let mut upgrades = Vec::new();
             let scale = window.window().scale_factor();
             let visible_range = visible.clone();
-            let drag = state.drag;
-            let reordered = state.pages.reordered_flags();
-            let show_all_sources =
-                state.export_only && state.pages.export_scope() == ExportScope::Selected;
+
             let mut thumbnails = Vec::with_capacity(visible.len());
             let mut l2_promoted = 0usize;
             let mut l2_decode_dur = Duration::ZERO;
@@ -2403,10 +2710,10 @@ impl Browser {
                         (true, img.is_none(), img.unwrap_or_default())
                     }
                 };
-                let show_source = if show_all_sources {
+                let show_source = if state.show_all_sources {
                     page.source_index != slot
                 } else {
-                    reordered.get(entry).copied().unwrap_or(false)
+                    state.reordered.get(entry).copied().unwrap_or(false)
                 };
                 thumbnails.push(Thumbnail {
                     index: slot as i32,
@@ -2422,9 +2729,6 @@ impl Browser {
                     failed,
                     selected: page.selected,
                     has_stamp: state.stamped_sources.contains(&page.source_index),
-                    dragging: drag.is_some_and(|d| d.from == slot),
-                    drop_before: drag.is_some_and(|d| d.target == Some((slot, false))),
-                    drop_after: drag.is_some_and(|d| d.target == Some((slot, true))),
                 });
             }
             // 已移除面板打开时，也尽力补齐列表中尚未缓存的小图（限制数量避免一次排太多任务）。
@@ -2615,6 +2919,9 @@ impl Browser {
                 outcome,
             )
         };
+        if window.get_drag_page() != 0 && self.state.borrow().drag.is_none() {
+            self.clear_drag_ui();
+        }
         window.set_grid_content_height(content_height);
         if let Some(top) = scroll_target {
             window.invoke_scroll_thumbnail_grid(top);
@@ -2909,17 +3216,14 @@ fn export_summary(scope: ExportScope, pages: &[ExportPage]) -> String {
     }
 }
 
-fn drop_destination(from: usize, target: usize, after: bool, count: usize) -> usize {
-    if count == 0 {
-        return 0;
+// 每 16ms 的逻辑像素位移，靠边时平滑加速。
+fn edge_scroll_step(y: f32, height: f32) -> f32 {
+    let band = 56.0_f32.min(height / 2.0);
+    if band <= 0.0 || !(0.0..height).contains(&y) {
+        return 0.0;
     }
-    let insert_idx = if after { target + 1 } else { target };
-    let dest = if from < insert_idx {
-        insert_idx.saturating_sub(1)
-    } else {
-        insert_idx
-    };
-    dest.min(count - 1)
+    let strength = (1.0 - y.min(height - y) / band).max(0.0);
+    (y - height / 2.0).signum() * strength * strength * 18.0
 }
 
 // Slint winit 一行滚轮为 60 个逻辑像素，触控板使用连续增量。
@@ -3534,6 +3838,272 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_in_one_row_reuses_tiles_and_reports_after_idle() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.5; 100].into(), false);
+        window.set_page_count(100);
+        browser.refresh();
+        update_timers_and_animations();
+        let first = window.get_thumbnails().row_data(0).unwrap();
+        for pos in 1..=10 {
+            window.invoke_scroll_thumbnail_grid(pos as f32);
+            update_timers_and_animations();
+        }
+        assert_eq!(first, window.get_thumbnails().row_data(0).unwrap());
+        clock.set(Duration::from_millis(200));
+        update_timers_and_animations();
+        let report = window.get_report();
+        assert!(report.contains("跳过 10 次模型刷新"), "{report}");
+        assert!(report.contains("原序"));
+        window.invoke_scroll_thumbnail_grid(400.0);
+        update_timers_and_animations();
+        assert!(window.get_thumbnails().row_data(0).unwrap().index > 0);
+    }
+
+    #[test]
+    fn landing_tracks_original_pages_and_yields_to_scroll_or_undo() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 30].into(), false);
+        window.set_page_count(30);
+        window.set_source_page_count(30);
+        for index in 0..30 {
+            let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(150, 210);
+            let color = if index == 0 {
+                Rgb8Pixel::new(165, 207, 247)
+            } else {
+                Rgb8Pixel::new(255, 255, 255)
+            };
+            buf.make_mut_slice().fill(color);
+            browser
+                .state
+                .borrow_mut()
+                .cache
+                .insert(index, 1400, Image::from_rgb8(buf), true);
+        }
+        browser.refresh();
+        update_timers_and_animations();
+        let x = window.get_grid_origin_x();
+        let y = window.get_grid_origin_y();
+        let width = window.get_grid_column_width();
+        let frame = |ms| {
+            clock.set(Duration::from_millis(ms));
+            update_timers_and_animations();
+            window.window().take_snapshot().unwrap()
+        };
+        window.invoke_drag_start(0, x + 3.8 * width, y + 145.0);
+        frame(0);
+        frame(160);
+        browser.finish_drag(true);
+        let landing = window.get_landing();
+        assert!(landing.active);
+        assert_eq!(landing.index, 3);
+        assert_eq!(window.get_thumbnails().row_data(3).unwrap().source_page, 1);
+        assert!((landing.motions.row_data(0).unwrap().dx - width).abs() < 0.1);
+        let first = frame(161);
+        let middle = frame(230);
+        let last = frame(780);
+        assert!(first.as_bytes() != middle.as_bytes());
+        assert!(middle.as_bytes() != last.as_bytes());
+        assert!(!window.get_landing().active);
+        window.invoke_drag_start(3, x + 5.0, y + 100.0);
+        browser.finish_drag(true);
+        assert!(window.get_landing().active);
+        window.invoke_scroll_thumbnail_grid(24.0);
+        update_timers_and_animations();
+        assert!(!window.get_landing().active);
+        window.invoke_undo();
+        assert_eq!(browser.state.borrow().pages.entries[3].source_index, 0);
+
+        window.set_requested_columns(1);
+        window.invoke_reset_thumbnail_scroll();
+        update_timers_and_animations();
+        window.invoke_drag_start(0, 500.0, y + 305.0);
+        browser.scroll_drag(2.5 * window.get_grid_view_height());
+        update_timers_and_animations();
+        frame(800);
+        frame(975);
+        browser.finish_drag(true);
+        assert!(window.get_landing().active);
+        frame(1050);
+        frame(1210);
+        window.invoke_undo();
+        assert!(!window.get_landing().active);
+    }
+
+    /// 固定窗口、同一滚动轨迹和热缓存。只测滚动回调，不包含 GPU 绘制与文档解码。
+    #[test]
+    #[ignore = "手动性能对比，使用 --ignored --nocapture"]
+    fn scroll_hot_path_benchmark() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        let mut tick = Duration::ZERO;
+        for (rev, pages) in [(1, 500), (2, 5000)] {
+            let ratios: slint::ModelRc<f32> = Rc::new(VecModel::from(vec![1.4; pages])).into();
+            window.invoke_document_opened(rev, ratios, false);
+            window.set_page_count(pages as i32);
+            let tile = Image::from_rgb8(SharedPixelBuffer::new(160, 224));
+            for page in 0..30 {
+                browser
+                    .state
+                    .borrow_mut()
+                    .cache
+                    .insert(page, 1024, tile.clone(), true);
+            }
+            browser.refresh();
+            update_timers_and_animations();
+            for stage in ["original", "cancel", "once", "repeated", "undo"] {
+                let moves = match stage {
+                    "cancel" | "once" => 1,
+                    "repeated" => 7,
+                    _ => 0,
+                };
+                for _ in 0..moves {
+                    window.invoke_drag_start(
+                        0,
+                        window.get_grid_origin_x() + 4.8 * window.get_grid_column_width(),
+                        window.get_grid_origin_y() + 100.0,
+                    );
+                    browser.finish_drag(stage != "cancel");
+                }
+                if stage == "undo" {
+                    for _ in 0..8 {
+                        window.invoke_undo();
+                    }
+                }
+                assert_eq!(
+                    browser.state.borrow().reordered.contains(&true),
+                    matches!(stage, "once" | "repeated")
+                );
+                tick += Duration::from_secs(1);
+                clock.set(tick);
+                update_timers_and_animations();
+                let mut times = Vec::new();
+                for i in 0..420 {
+                    tick += Duration::from_millis(8);
+                    clock.set(tick);
+                    let t = Instant::now();
+                    window.invoke_scroll_thumbnail_grid(
+                        (60 - (i % 120_i32 - 60).abs()) as f32 * 12.0,
+                    );
+                    update_timers_and_animations();
+                    if i >= 60 {
+                        times.push(t.elapsed().as_nanos());
+                    }
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "scroll pages={pages} {stage} median={}us p95={}us",
+                    times[180] / 1000,
+                    times[342] / 1000
+                );
+                window.invoke_scroll_thumbnail_grid(0.0);
+                update_timers_and_animations();
+            }
+        }
+    }
+
+    #[test]
+    fn drag_survives_source_recycling_and_tracks_a_stationary_cursor() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 20].into(), false);
+        window.set_page_count(20);
+        window.set_requested_columns(1);
+        update_timers_and_animations();
+        let height = window.get_grid_view_height();
+        let x = 550.0;
+        let y = window.get_grid_origin_y() + height * 0.25;
+        let pos = slint::LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x + 20.0, y),
+        });
+        update_timers_and_animations();
+        assert_eq!(window.get_drag_page(), 1);
+        assert!(!window.get_gap().active);
+        assert!(!browser.hover_timer.running());
+        browser.scroll_drag(6.0 * height);
+        update_timers_and_animations();
+        assert_eq!(window.get_thumbnails().row_data(0).unwrap().index, 6);
+        assert_eq!(window.get_gap().index, 6);
+        assert!(window.get_gap().active);
+        assert_eq!(window.get_drag_page(), 1);
+        assert!(!window.get_can_undo());
+        browser.drag_to(x, window.get_grid_origin_y() + height - 8.0);
+        assert!(browser.edge_timer.running());
+        clock.set(Duration::from_millis(20));
+        update_timers_and_animations();
+        assert!(window.get_grid_scroll_top() > height * 6.0);
+        browser.drag_to(x, y);
+        assert!(!browser.edge_timer.running());
+        browser.finish_drag(true);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+        update_timers_and_animations();
+        assert_eq!(window.get_selected_count(), 0);
+        assert_eq!(browser.state.borrow().pages.entries[5].source_index, 0);
+        assert_eq!(window.get_drag_page(), 0);
+        assert!(!window.get_gap().active);
+        assert!(window.get_can_undo());
+        window.invoke_undo();
+        assert_eq!(browser.state.borrow().pages.entries[0].source_index, 0);
+        assert!(!window.get_can_undo());
+        window.invoke_redo();
+        assert_eq!(browser.state.borrow().pages.entries[5].source_index, 0);
+    }
+
+    #[test]
+    fn wrap_guide_follows_row_and_cancel_or_outside_release_preserves_order() {
+        let (window, _clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 30].into(), false);
+        window.set_page_count(30);
+        browser.refresh();
+        update_timers_and_animations();
+        let x = window.get_grid_origin_x();
+        let y = window.get_grid_origin_y();
+        let cols = window.get_grid_columns();
+        let second = window.get_thumbnails().row_data(cols as usize).unwrap().top;
+        window.invoke_drag_start(0, x + window.get_grid_view_width() - 4.0, y + 80.0);
+        let end = window.get_gap();
+        assert_eq!((end.index, end.row), (cols, 0));
+        browser.drag_to(x + 3.0, y + second + 20.0);
+        let start = window.get_gap();
+        assert_eq!((start.index, start.row), (cols, 1));
+        browser.finish_drag(false);
+        assert_eq!(window.get_drag_page(), 0);
+        assert!(!window.get_gap().active);
+        assert!(!window.get_can_undo());
+        window.invoke_drag_start(1, x + window.get_grid_column_width(), y + 80.0);
+        assert!(!window.get_gap().active);
+        browser.finish_drag(true);
+        assert!(!window.get_can_undo());
+        window.invoke_drag_start(1, x + 1.0, y + 5.0);
+        browser.drag_to(x - 1.0, y + 50.0);
+        assert!(!window.get_gap().active);
+        browser.finish_drag(true);
+        assert!(!window.get_can_undo());
+        assert!(!browser.edge_timer.running());
+    }
+
+    #[test]
     fn stationary_cursor_can_zoom_after_scrolling_across_pages() {
         let (window, clock) = test_window();
         let (sender, _jobs) = channel();
@@ -3742,9 +4312,8 @@ mod tests {
         // Drag slot 2 before slot 0.
         let origin_x = window.get_grid_origin_x();
         let origin_y = window.get_grid_origin_y();
-        window.invoke_drag_start(2);
-        window.invoke_drag_move(2, origin_x + 10.0, origin_y + 20.0);
-        window.invoke_drag_end(2);
+        window.invoke_drag_start(2, origin_x + 10.0, origin_y + 20.0);
+        browser.finish_drag(true);
         assert_eq!(window.get_thumbnails().row_data(0).unwrap().source_page, 3);
         assert_eq!(window.get_thumbnails().row_data(1).unwrap().source_page, 1);
         assert_eq!(window.get_thumbnails().row_data(1).unwrap().rotation, 90);
@@ -3785,6 +4354,18 @@ mod tests {
         assert!(window.get_export_only());
         let tiles = window.get_thumbnails();
         assert_eq!(tiles.row_count(), 2);
+        assert_eq!(tiles.row_data(1).unwrap().source_page, 4);
+
+        // 筛选视图的页间位置仍映射到完整页序，撤销后筛选不变。
+        window.invoke_drag_start(
+            1,
+            window.get_grid_origin_x() + 10.0,
+            window.get_grid_origin_y() + 80.0,
+        );
+        browser.finish_drag(true);
+        assert_eq!(tiles.row_data(0).unwrap().source_page, 4);
+        assert_eq!(tiles.row_data(1).unwrap().source_page, 2);
+        window.invoke_undo();
         assert_eq!(tiles.row_data(1).unwrap().source_page, 4);
 
         // 在筛选视图里旋转第 2 张，作用到原第 4 页。

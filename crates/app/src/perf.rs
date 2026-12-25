@@ -86,3 +86,54 @@ pub fn log_first_screen_if_needed(
         );
     }
 }
+
+/// 连续滚动时只记时间，不逐帧格式化报告。绘制间隔包含输入节奏，不等于 GPU 帧耗时。
+#[derive(Default)]
+pub struct ScrollSamples {
+    callbacks: Vec<u64>,
+    redraws: Vec<u64>,
+    last_redraw: Option<Instant>,
+    skipped: usize,
+}
+
+impl ScrollSamples {
+    pub fn record_scroll(&mut self, elapsed: std::time::Duration, skipped: bool) {
+        if self.callbacks.len() < 4096 {
+            self.callbacks.push(elapsed.as_nanos() as u64);
+            self.skipped += usize::from(skipped);
+        }
+    }
+
+    pub fn record_redraw(&mut self) {
+        if self.callbacks.is_empty() || self.redraws.len() >= 4096 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_redraw.replace(now) {
+            self.redraws.push((now - last).as_nanos() as u64);
+        }
+    }
+
+    pub fn summary(mut self, columns: i32, reordered: bool) -> Option<String> {
+        let count = self.callbacks.len();
+        if count < 5 {
+            return None;
+        }
+        let percentile = |times: &mut [u64]| {
+            times.sort_unstable();
+            times[(times.len() * 95).div_ceil(100) - 1] as f64 / 1_000_000.0
+        };
+        let redraw = if self.redraws.len() >= 4 {
+            format!("，绘制间隔 P95 {:.2} ms", percentile(&mut self.redraws))
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "滚动（{columns} 列，{}，{count} 次，跳过 {} 次模型刷新）：回调 P95 {:.3} ms，最长 {:.3} ms{redraw}",
+            if reordered { "已调序" } else { "原序" },
+            self.skipped,
+            percentile(&mut self.callbacks),
+            self.callbacks[count - 1] as f64 / 1_000_000.0,
+        ))
+    }
+}

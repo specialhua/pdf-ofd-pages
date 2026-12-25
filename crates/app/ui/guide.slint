@@ -81,7 +81,8 @@ export component Guide inherits Rectangle {
             { inputs: ["单击"], description: "选中或取消选中页面" },
             { inputs: [shift, "单击"], description: "连续选页" },
             { inputs: [primary, "A"], description: "全选页面" },
-            { inputs: ["拖动"], description: "拖动缩略图调整页序" },
+            { inputs: ["拖动", "＋", "滚轮"], description: "跨页滚动，松开鼠标插入，Esc 取消" },
+            { inputs: ["拖动"], description: "拖动页面调整页序，靠近上下边缘自动滚动" },
         ] },
         { title: "编辑", rows: [
             { inputs: [primary, "Z"], description: "撤销" },
