@@ -13,19 +13,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-uos:
-    name: UOS 20 ARM64 (compat)
-    runs-on: ubuntu-latest
+  build-compat:
+    name: Linux ${{ matrix.arch }} (compat)
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            experimental: false
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+            experimental: false
+          - arch: loong64
+            target: loongarch64-unknown-linux-gnu
+            experimental: true
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-${{ matrix.arch }}
 
       - name: Install Zig & cargo-zigbuild
         uses: mlugg/setup-zig@v2
@@ -35,13 +51,36 @@ jobs:
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
 
-      - name: Build UOS 20 ARM64 deb
+      - name: Build compatibility deb
+        env:
+          COMPAT_ARCH: ${{ matrix.arch }}
         run: bash packaging/build_deb.sh
+
+      - name: Check packaged architecture and run headless self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=(dist/*_${{ matrix.arch }}.deb)
+          test "${#deb[@]}" -eq 1
+          test "$(dpkg-deb -f "${deb[0]}" Architecture)" = "${{ matrix.arch }}"
+          dpkg-deb -x "${deb[0]}" "$RUNNER_TEMP/package"
+          app="$RUNNER_TEMP/package/usr/bin/pdf-ofd-pages"
+          case "${{ matrix.arch }}" in
+            amd64) "$app" --selftest ;;
+            arm64|loong64)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends qemu-user libc6-${{ matrix.arch }}-cross libgcc-s1-${{ matrix.arch }}-cross
+              cpu="${{ matrix.target }}"
+              cpu="${cpu%%-*}"
+              "qemu-$cpu" -L "/usr/$cpu-linux-gnu" "$app" --selftest
+              ;;
+          esac
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-uos-arm64
-          path: dist/*_uos20_arm64.deb
+          name: dist-compat-${{ matrix.arch }}
+          path: dist/*_${{ matrix.arch }}.deb
+          if-no-files-found: error
 
   build-linux:
     name: Linux ${{ matrix.arch }} (desktop)
@@ -155,7 +194,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-uos, build-linux, build-macos, build-windows]
+    needs: [build-compat, build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

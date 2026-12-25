@@ -1,31 +1,35 @@
 #!/bin/bash
-# 交叉编译并打包 UOS 20 离线兼容 deb（compat 档：纯软件渲染、无显卡驱动依赖、glibc 2.28、xz 压缩）。
-# 需要 cargo-zigbuild、zig 和 dpkg-deb。
-# 用法:
-#   bash packaging/build_deb.sh                 # 默认 arm64
-#   UOS_ARCH=amd64 bash packaging/build_deb.sh  # 可选 amd64
-# 输出: dist/pdf-ofd-pages_<版本>_uos20_<架构>.deb
+# 信创兼容版。需要 cargo-zigbuild、Zig、dpkg-deb 和对应的 Rust target。
+# COMPAT_ARCH=arm64|amd64|loong64 bash packaging/build_deb.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NAME="pdf-ofd-pages"
-ARCH="${UOS_ARCH:-arm64}"
+ARCH="${COMPAT_ARCH:-${UOS_ARCH:-arm64}}"
+GLIBC=2.28
+FLAVOR=compat
 case "$ARCH" in
     arm64|aarch64)
         TARGET="aarch64-unknown-linux-gnu"
         DEB_ARCH="arm64"
+        FLAVOR=uos20  # 保留已有下载文件名
         ;;
     amd64|x86_64)
         TARGET="x86_64-unknown-linux-gnu"
         DEB_ARCH="amd64"
         ;;
+    loong64|loongarch64)
+        TARGET="loongarch64-unknown-linux-gnu"
+        DEB_ARCH="loong64"
+        GLIBC=2.36  # 上游 LoongArch LP64D ABI，不适用于旧世界系统
+        FLAVOR=compat_experimental
+        ;;
     *)
-        echo "不支持的 UOS 架构：$ARCH（可选 arm64 / amd64）" >&2
+        echo "不支持的兼容版架构：${ARCH}（可选 arm64 / amd64 / loong64）" >&2
         exit 1
         ;;
 esac
 
-GLIBC="2.28"  # UOS 20
 # 2.0.0-alpha.0 写成 2.0.0~alpha.0，否则 dpkg 会认为它比 2.0.0 新
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/app/Cargo.toml | head -n 1 | sed 's/-/~/')
 
@@ -51,16 +55,16 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: $DEB_ARCH
-Depends: libc6 (>= $GLIBC), libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Depends: libc6 (>= $GLIBC), libgcc-s1 | libgcc1, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Suggests: zenity, xdg-desktop-portal
 Maintainer: specialhua <haochun1588@gmail.com>
-Description: PDF与OFD页面整理工具（UOS 离线兼容版）
+Description: PDF与OFD页面整理工具（信创离线兼容版）
  平铺 PDF 和 OFD 缩略图，支持悬停预览、选页整理并导出 PDF 或 OFD。
- 使用纯软件渲染与保守并发策略，面向离线 UOS 20 等受限环境优化兼容性。
+ 使用纯软件渲染与保守并发策略，适用于离线办公环境。
 EOF
 chmod 755 "$ROOT"
 mkdir -p dist
-OUT="dist/${NAME}_${VERSION}_uos20_${DEB_ARCH}.deb"
+OUT="dist/${NAME}_${VERSION}_${FLAVOR}_${DEB_ARCH}.deb"
 # UOS 的 dpkg 需要 xz 压缩
 dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT"
-echo "已生成 UOS 兼容安装包：$OUT"
+echo "已生成信创兼容安装包：$OUT"

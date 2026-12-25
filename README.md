@@ -60,7 +60,15 @@
 - **macOS**：Apple Silicon 选 `arm64`，Intel 选 `x86_64`。打开 `.dmg`，把 App 拖入「应用程序」。发布包采用临时签名，尚未经过 Apple 公证。如果首次打开时被系统拦截，先关闭提示，再前往「系统设置 → 隐私与安全性」，点按「仍要打开」并确认。[Apple 官方说明](https://support.apple.com/zh-cn/102445)
 - **Windows x64**：可选 `.exe` 安装包或 `.zip` 便携版。
 - **Linux**：提供 amd64 和 arm64 的 `.deb`、`.tar.gz`，x86_64 另有 AppImage。
-- **统信 UOS V20 ARM64**：下载文件名含 `_uos20_arm64.deb` 的兼容包，用 `sudo dpkg -i` 安装。
+- **信创 Linux 桌面**：在使用 DEB 的系统上运行 `dpkg --print-architecture` 和 `getconf GNU_LIBC_VERSION`，按下表选择软件渲染兼容包。银河麒麟桌面和新增架构尚待真机验证。
+
+| dpkg 架构 | 文件名后缀 | glibc 最低版本 | 适用范围 |
+| --- | --- | --- | --- |
+| `arm64` | `_uos20_arm64.deb` | 2.28 | 统信 UOS V20，飞腾、鲲鹏等 |
+| `amd64` | `_compat_amd64.deb` | 2.28 | 海光、兆芯等 x86-64 电脑 |
+| `loong64` | `_compat_experimental_loong64.deb` | 2.36 | 龙芯实验版，仅限新世界 LP64D ABI、支持 LSX 且兼容 Linux 5.19 用户态接口的系统 |
+
+龙芯设备仅凭 `uname -m` 显示 `loongarch64` 无法确认兼容性。旧世界 LoongArch 和 MIPS 龙芯不适用，请勿强制跨架构安装。
 
 ### 基本操作
 
@@ -87,7 +95,9 @@
 
 - **PDF**：`hayro` 0.9.0 负责缩略图和大图渲染，`lopdf` 0.46.0 负责提取页面、重排和写入旋转角度。
 - **OFD**：使用 [specialhua/ofdrw-rs](https://github.com/specialhua/ofdrw-rs) 解析、渲染和转换 OFD，以 [Java 版 OFDRW](https://github.com/ofdrw/ofdrw) 的 2.5.3 版为对标基线。引擎锁定版本和升级流程见 [OFD 引擎说明](docs/ofd-engine.md)。
-- **平台**：默认构建档位为 `desktop`，通用 Linux 发布包以 glibc 2.31 为基线。统信 UOS V20 使用 `compat` 档位，采用软件渲染，发布包以 glibc 2.28 为基线。
+- **平台**：默认构建档位为 `desktop`，通用 Linux 发布包以 glibc 2.31 为基线。信创版使用 `compat` 档位，采用软件渲染，各架构基线见上表。
+
+在 GitHub Actions 手动运行 [Release](.github/workflows/release.yml) 并选择分支，可在云端构建和下载测试包，无需本机安装交叉编译工具。仅 `v*` 标签触发正式发布。兼容包解包后运行 `--selftest` 检查无界面启动，ARM64 和 LoongArch64 使用 QEMU。龙芯实验任务失败时跳过该包，其余平台仍可发布。
 
 历史性能基线（144 DPI）：在 Apple Silicon macOS 上，打开一份 27 MB、665 页的 PDF 并渲染首页，自检耗时为 14–26 ms。OFD 引擎的电子发票和数科版式样本单页渲染耗时分别为 10 ms 和 56 ms。[OFD 引擎基准说明](https://github.com/specialhua/ofdrw-rs/blob/perf/tools/baseline/README.md)
 
@@ -166,7 +176,7 @@ pdf-ofd-pages/
 │   ├── LicenseRef-Slint-Royalty-free-2.0.md
 │   └── ofdrw-rs-NOTICE
 └── packaging/
-    ├── build_deb.sh              # 构建统信 UOS V20 的 .deb 安装包
+    ├── build_deb.sh              # 构建信创兼容版 .deb 安装包
     ├── build_linux.sh            # 构建通用 Linux 安装包
     ├── build_macos.sh            # 构建 macOS 应用和 .dmg 镜像
     ├── build_windows.ps1         # 构建 Windows 安装包和便携版
