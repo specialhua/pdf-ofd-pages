@@ -325,6 +325,7 @@ fn bench(args: &[String]) -> i32 {
 fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::PlatformError> {
     let backend = window_backend::select()?;
     let window = MainWindow::new()?;
+    window.set_is_macos(cfg!(target_os = "macos"));
     window.set_about_version(env!("CARGO_PKG_VERSION").into());
     window.set_about_architecture(report::about_architecture().into());
     window.set_about_repo_url(REPO_URL.into());

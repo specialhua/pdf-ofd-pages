@@ -742,7 +742,7 @@ impl Browser {
                 window.set_thumbnail_report("".into());
                 window.set_removed_visible(false);
                 window.set_ofd_confirm_visible(false);
-                window.set_about_visible(false);
+                window.set_info_dialog_visible(false);
                 view.sync_page_meta(&window);
             }
         });
@@ -903,8 +903,8 @@ impl Browser {
                             return EventResult::PreventDefault;
                         }
                         if let Some(window) = view.window.upgrade() {
-                            if window.get_about_visible() {
-                                window.set_about_visible(false);
+                            if window.get_info_dialog_visible() {
+                                window.set_info_dialog_visible(false);
                                 return EventResult::PreventDefault;
                             }
                             if window.get_ofd_confirm_visible() {
@@ -927,7 +927,7 @@ impl Browser {
                             !w.get_busy()
                                 && !w.get_range_input_focused()
                                 && !w.get_ofd_confirm_visible()
-                                && !w.get_about_visible()
+                                && !w.get_info_dialog_visible()
                         });
                         if can_handle {
                             if let Key::Character(ch) = &event.logical_key {
@@ -1648,7 +1648,7 @@ impl Browser {
             return false;
         };
         if window.get_busy()
-            || window.get_about_visible()
+            || window.get_info_dialog_visible()
             || window.get_ofd_confirm_visible()
             || self.state.borrow().drag.is_some()
         {

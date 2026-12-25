@@ -1,0 +1,157 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+
+component Keycap inherits Rectangle {
+    in property <string> label;
+    width: max(25px, caption.preferred-width + 14px);
+    height: 24px;
+    border-radius: 5px;
+    background: Palette.foreground.with-alpha(0.23);
+    Rectangle {
+        y: 0px;
+        height: parent.height - 1.5px;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Palette.foreground.with-alpha(0.15);
+        background: Palette.color-scheme == ColorScheme.dark ? #414143 : #ffffff;
+        caption := Text {
+            text: root.label;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: root.label == "⌘" || root.label == "⇧" ? 15px : 12px;
+            font-weight: 500;
+        }
+    }
+}
+
+component MouseGlyph inherits Rectangle {
+    in property <string> action;
+    width: 24px;
+    height: 24px;
+    Path {
+        width: 24px;
+        height: 24px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: Palette.foreground.with-alpha(0.72);
+        stroke-width: 1.5px;
+        fill: transparent;
+        commands: "M4.5 9 a7.5 7.5 0 0 1 15 0 v6 a7.5 7.5 0 0 1 -15 0 Z M4.5 11.5 H19.5 M12 1.5 V11.5";
+    }
+    if root.action == "单击" || root.action == "拖动": Path {
+        width: 24px;
+        height: 24px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: Palette.accent-background;
+        commands: "M5.5 10.5 V9 Q5.5 3.5 11 2.5 V10.5 Z";
+    }
+    Rectangle {
+        x: 10px;
+        y: 4px;
+        width: 4px;
+        height: 6px;
+        border-radius: 2px;
+        background: root.action == "中键" || root.action == "滚轮"
+            ? Palette.accent-background : Palette.foreground;
+    }
+}
+
+// 每一行按显示顺序组合键帽、鼠标动作和“或”分隔符。
+struct GuideSection {
+    title: string,
+    rows: [{ inputs: [string], description: string }],
+}
+
+export component Guide inherits Rectangle {
+    in property <bool> mac;
+    private property <string> primary: mac ? "⌘" : "Ctrl";
+    private property <string> shift: mac ? "⇧" : "Shift";
+    private property <[GuideSection]> sections: [
+        { title: "预览", rows: [
+            { inputs: ["悬停"], description: "指向缩略图查看大图" },
+            { inputs: ["空格", "或", "中键"], description: "进入或退出放大预览" },
+            { inputs: ["滚轮"], description: "放大预览时缩放页面" },
+            { inputs: ["Esc"], description: "退出预览" },
+        ] },
+        { title: "选页与排序", rows: [
+            { inputs: ["单击"], description: "选中或取消选中页面" },
+            { inputs: [shift, "单击"], description: "连续选页" },
+            { inputs: [primary, "A"], description: "全选页面" },
+            { inputs: ["拖动"], description: "拖动缩略图调整页序" },
+        ] },
+        { title: "编辑", rows: [
+            { inputs: [primary, "Z"], description: "撤销" },
+            { inputs: [shift, primary, "Z", "或", primary, "Y"], description: "重做" },
+        ] },
+    ];
+
+    Text {
+        y: 0px;
+        height: 46px;
+        text: "操作指南";
+        font-size: 16px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ScrollView {
+        y: 46px;
+        height: parent.height - self.y - 12px;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, body.preferred-height);
+        body := VerticalLayout {
+            width: parent.visible-width;
+            padding-left: 26px;
+            padding-right: 26px;
+            padding-bottom: 6px;
+            alignment: start;
+            spacing: 12px;
+            for section[index] in root.sections: VerticalLayout {
+                spacing: 11px;
+                if index > 0: Rectangle {
+                    height: 1px;
+                    background: Palette.foreground.with-alpha(0.12);
+                }
+                Text {
+                    text: section.title;
+                    font-size: 12px;
+                    font-weight: 600;
+                    opacity: 0.65;
+                }
+                for row in section.rows: HorizontalLayout {
+                    height: 24px;
+                    spacing: 5px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 5px;
+                        for input in row.inputs: HorizontalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            property <bool> mouse: input == "悬停" || input == "中键" || input == "滚轮" || input == "单击" || input == "拖动";
+                            if mouse: MouseGlyph { action: input; }
+                            if mouse || input == "或": Text {
+                                text: input;
+                                font-size: 12px;
+                                opacity: input == "或" ? 0.55 : 0.9;
+                                vertical-alignment: center;
+                            }
+                            if !mouse && input != "或": Keycap { label: input; }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        font-size: 13px;
+                        text: row.description;
+                    }
+                }
+            }
+        }
+    }
+}
