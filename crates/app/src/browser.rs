@@ -63,7 +63,7 @@ pub fn schedule_summary() -> String {
         "448/576/640px"
     };
     format!(
-        "线程 {}，OFD滚动防抖 {} ms，预取 {}，长边上限 {}，L1 {}页/{}MB，L2 {}页/{}MB",
+        "线程 {}，OFD及单列滚动防抖 {} ms，多列预取 {}，多列长边上限 {}，L1 {}页/{}MB，L2 {}页/{}MB",
         thumbnails::worker_count(),
         SCROLL_IDLE.as_millis(),
         prefetch,
@@ -623,6 +623,7 @@ pub struct Browser {
     state: RefCell<State>,
     tiles: Rc<VecModel<Thumbnail>>,
     removed: Rc<VecModel<RemovedPage>>,
+    main_cursor: Cell<Option<(f32, f32)>>,
     pointer_target: Cell<Option<Anchor>>,
     space_consumed: Cell<bool>,
     middle_consumed: Cell<bool>,
@@ -676,6 +677,7 @@ impl Browser {
             state: RefCell::default(),
             tiles,
             removed,
+            main_cursor: Cell::default(),
             pointer_target: Cell::default(),
             space_consumed: Cell::default(),
             middle_consumed: Cell::default(),
@@ -868,17 +870,30 @@ impl Browser {
                 {
                     return EventResult::PreventDefault
                 }
-                WindowEvent::CursorMoved { position, .. } if view.detail.get().is_some() => {
+                WindowEvent::CursorMoved { position, .. } => {
                     if let Some(window) = view.window.upgrade() {
                         let p = position.to_logical::<f32>(window.window().scale_factor() as f64);
-                        view.detail_cursor.set(Some((p.x, p.y)));
+                        view.main_cursor.set(Some((p.x, p.y)));
+                        if view.detail.get().is_some() {
+                            view.detail_cursor.set(Some((p.x, p.y)));
+                        }
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
+                    view.main_cursor.set(None);
                     if view.detail_window.borrow().is_none() {
                         view.detail_cursor.set(None);
                     }
                     view.suppress_at.set(None);
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    // 跨屏时逻辑窗口尺寸可能不变，等 Slint 更新缩放比例后再补绘。
+                    let weak = Rc::downgrade(&view);
+                    Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(view) = weak.upgrade() {
+                            view.refresh();
+                        }
+                    });
                 }
                 WindowEvent::DroppedFile(path) => {
                     view.dismiss_preview();
@@ -1573,14 +1588,16 @@ impl Browser {
     fn grid_moved(self: &Rc<Self>) {
         self.cancel_preview();
         self.blocked_hover.set(None);
-        let is_ofd = {
+        let debounce = {
             let mut state = self.state.borrow_mut();
-            if state.is_ofd {
+            let debounce = state.is_ofd
+                || self.window.upgrade().is_some_and(|w| w.get_grid_columns() == 1);
+            if debounce {
                 state.last_scroll_at.get_or_insert_with(Instant::now);
             }
-            state.is_ofd
+            debounce
         };
-        if is_ofd {
+        if debounce {
             let view = Rc::downgrade(self);
             self.scroll_timer
                 .start(TimerMode::SingleShot, SCROLL_IDLE, move || {
@@ -1642,9 +1659,36 @@ impl Browser {
             && self.open_detail()
     }
 
+    // 滚动会取消悬停，但静止指针未必再收到 TouchArea 的移入事件。
+    // 仅在主动放大时重新命中可见纸面，不启动或重置多列的悬停定时器。
+    fn grid_anchor_at_cursor(&self, window: &MainWindow) -> Option<Anchor> {
+        let (x, y) = self.main_cursor.get()?;
+        let top = window.get_grid_origin_y();
+        if window.get_removed_visible() || !(top..top + window.get_grid_view_height()).contains(&y) {
+            return None;
+        }
+        let state = self.state.borrow();
+        self.tiles.iter().find_map(|tile| {
+            let position = tile.index as usize;
+            let b = window.invoke_grid_paper_bounds(tile);
+            if !(b.left..b.right).contains(&x) || !(b.top..b.bottom).contains(&y) {
+                return None;
+            }
+            let slot = state.entry_slot(position)?;
+            let page = state.pages.entries[slot];
+            Some(Anchor {
+                target: HoverTarget::Grid(slot),
+                source_index: page.source_index,
+                rotation: page.rotation,
+                x,
+                y,
+                paper: [b.left, b.top, b.right, b.bottom],
+            })
+        })
+    }
+
     fn open_detail(self: &Rc<Self>) -> bool {
-        let (Some(window), Some(anchor)) = (self.window.upgrade(), self.pointer_target.get())
-        else {
+        let Some(window) = self.window.upgrade() else {
             return false;
         };
         if window.get_busy()
@@ -1654,6 +1698,13 @@ impl Browser {
         {
             return false;
         }
+        let Some(anchor) = self
+            .pointer_target
+            .get()
+            .or_else(|| self.grid_anchor_at_cursor(&window))
+        else {
+            return false;
+        };
         let mut state = self.state.borrow_mut();
         let page = match anchor.target {
             HoverTarget::Grid(slot)
@@ -1919,6 +1970,12 @@ impl Browser {
             .is_some_and(|a| a.target == anchor.target)
         {
             self.pointer_target.set(None);
+        }
+        // 单列只记录指针位置，供空格和中键主动放大。已移除列表仍可悬停预览。
+        if matches!(anchor.target, HoverTarget::Grid(_))
+            && self.window.upgrade().is_some_and(|w| w.get_grid_columns() == 1)
+        {
+            return;
         }
         if let Some((target, reentered)) = self.blocked_hover.get() {
             if anchor.target == target {
@@ -2273,15 +2330,16 @@ impl Browser {
             let total = state.view.len();
             let columns = window.get_grid_columns().max(1) as usize;
             let paper_width = window.get_paper_width().max(1.0);
+            let view_height = window.get_grid_layout_height();
             let scroll = window.get_grid_scroll_top();
             let mut scroll_target = None;
             if !state
                 .grid
                 .as_ref()
-                .is_some_and(|grid| grid.matches(columns, paper_width))
+                .is_some_and(|grid| grid.matches(columns, paper_width, view_height))
             {
                 let ratios = state.effective_ratios();
-                let grid = Grid::new(columns, paper_width, &ratios);
+                let grid = Grid::new(columns, paper_width, view_height, &ratios);
                 if let Some(old) = &state.grid {
                     let page = old.visible(scroll, 1.0, total).start;
                     if page < total && scroll > 0.0 {
@@ -2323,8 +2381,8 @@ impl Browser {
                 let grid = state.grid.as_ref().unwrap();
                 let top = grid.top(slot);
                 let row_paper_height = grid.row_paper_height(slot);
-                let paper_height = Grid::paper_height(paper_width, ratio);
-                let edge = thumbnail_edge(paper_width, paper_height, scale);
+                let (paper_width, paper_height) = grid.paper_size(ratio);
+                let edge = thumbnail_edge(paper_width, paper_height, scale, columns);
                 let (ready, failed, image) = match state
                     .cache
                     .get_for_display_timed(page.source_index, page.rotation)
@@ -2356,6 +2414,7 @@ impl Browser {
                     show_source,
                     rotation: page.rotation.degrees(),
                     top,
+                    paper_width,
                     paper_height,
                     row_paper_height,
                     image,
@@ -2424,7 +2483,7 @@ impl Browser {
                     Some(scroll_at) => (
                         BatchKind::Scroll,
                         scroll_at,
-                        if state.is_ofd {
+                        if state.is_ofd || columns == 1 {
                             SCROLL_IDLE.as_millis() as u32
                         } else {
                             0
@@ -2450,9 +2509,19 @@ impl Browser {
 
             let mut wanted_sources = visible_sources;
             let mut prefetch = Vec::new();
+            // 为前后页均分可见页之外的预算，避免大图在预取和淘汰之间循环。
+            let neighbor_budget = if columns == 1 {
+                let visible_bytes: usize = state.cache.hot.iter()
+                    .filter(|entry| wanted_sources.contains(&entry.source_index))
+                    .map(HotThumbnail::bytes)
+                    .sum();
+                L1_CACHE_BYTES.saturating_sub(visible_bytes) / 2
+            } else {
+                0
+            };
             if !visible_range.is_empty() {
                 let next_end = (visible_range.end + columns).min(total);
-                let prev_start = if cfg!(feature = "desktop") {
+                let prev_start = if columns == 1 || cfg!(feature = "desktop") {
                     visible_range.start.saturating_sub(columns)
                 } else {
                     visible_range.start
@@ -2463,8 +2532,19 @@ impl Browser {
                     wanted_sources.insert(page.source_index);
                     if missing.is_empty() && upgrades.is_empty() {
                         let ratio = state.ratio_for_slot(entry);
-                        let paper_height = Grid::paper_height(paper_width, ratio);
-                        let edge = thumbnail_edge(paper_width, paper_height, scale);
+                        let (paper_width, paper_height) =
+                            state.grid.as_ref().unwrap().paper_size(ratio);
+                        let edge = thumbnail_edge(paper_width, paper_height, scale, columns);
+                        let edge = if columns == 1 {
+                            let bytes_per_pixel = if cfg!(feature = "desktop") { 7 } else { 3 };
+                            let max_edge = ((neighbor_budget / bytes_per_pixel) as f32).sqrt() as u32;
+                            if max_edge < 192 {
+                                continue;
+                            }
+                            edge.min(max_edge)
+                        } else {
+                            edge
+                        };
                         let cached_edge = state.cache.cached_edge(page.source_index);
                         if cached_edge.is_none_or(|cached| cached < edge) {
                             prefetch.push((page.source_index, edge));
@@ -2847,8 +2927,12 @@ fn zoom_step(old: f32, delta: f32) -> f32 {
     (old * 1.15_f32.powf(delta / 60.0)).clamp(1.0, 4.0)
 }
 
-fn thumbnail_edge(width: f32, height: f32, scale: f32) -> u32 {
+fn thumbnail_edge(width: f32, height: f32, scale: f32, columns: usize) -> u32 {
     let logical_max = width.max(height);
+    if columns == 1 {
+        let (_, limit) = PreviewMode::Detail.limits();
+        return (logical_max * scale).ceil().clamp(1.0, limit as f32) as u32;
+    }
     // 按卡片逻辑尺寸分级限制最大物理长边，避免高分屏 5 列网格把小卡片渲染到 1024px 浪费 3 倍像素与显存。
     let cap = if cfg!(feature = "desktop") {
         if logical_max <= 440.0 {
@@ -3406,6 +3490,169 @@ mod tests {
         clock.set(HOVER_DELAY * 2);
         update_timers_and_animations();
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn grid_scroll_keeps_manual_zoom_separate_from_delayed_hover() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.4; 60].into(), false);
+        window.set_page_count(60);
+        browser.refresh();
+        update_timers_and_animations();
+        let position = slint::LogicalPosition::new(80.0, 220.0);
+        browser.main_cursor.set(Some((position.x, position.y)));
+        window.window().dispatch_event(WindowEvent::PointerMoved { position });
+        update_timers_and_animations();
+        let first = browser.pointer_target.get().unwrap();
+        let bounds = window.invoke_grid_paper_bounds(window.get_thumbnails().row_data(0).unwrap());
+        assert_eq!(first.paper, [bounds.left, bounds.top, bounds.right, bounds.bottom]);
+        assert!(browser.hover_timer.running());
+        let columns = window.get_grid_columns();
+        let row = window.get_thumbnails().row_data(columns as usize).unwrap();
+        window.invoke_scroll_thumbnail_grid(row.top);
+        update_timers_and_animations();
+        clock.set(HOVER_DELAY);
+        update_timers_and_animations();
+        assert!(browser.hovered.get().is_none());
+        assert!(!window.get_preview_visible());
+        assert!(browser.open_detail_from_space());
+        assert_eq!(window.get_detail_page(), columns + 1);
+        browser.close_detail();
+
+        let next = slint::LogicalPosition::new(position.x + window.get_grid_column_width(), position.y);
+        browser.main_cursor.set(Some((next.x, next.y)));
+        window.window().dispatch_event(WindowEvent::PointerMoved { position: next });
+        update_timers_and_animations();
+        assert!(browser.hover_timer.running());
+        assert!(!window.get_preview_visible());
+        clock.set(HOVER_DELAY * 2);
+        update_timers_and_animations();
+        assert_eq!(browser.hovered.get().unwrap().source_index, columns as usize + 1);
+        assert!(browser.state.borrow().preview_pending.is_some());
+    }
+
+    #[test]
+    fn stationary_cursor_can_zoom_after_scrolling_across_pages() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.5; 12].into(), false);
+        window.set_page_count(12);
+        window.set_requested_columns(1);
+        update_timers_and_animations();
+        let position = slint::LogicalPosition::new(550.0, 250.0);
+        window.window().dispatch_event(WindowEvent::PointerMoved { position });
+        update_timers_and_animations();
+        // 测试窗口只派发 Slint 事件，补上原生 CursorMoved 记录的窗口坐标。
+        browser.main_cursor.set(Some((position.x, position.y)));
+        let initial = browser.pointer_target.get().unwrap();
+        let scroll = |delta_y| {
+            window.window().dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y,
+            });
+            update_timers_and_animations();
+        };
+        let space = |pressed| browser.detail_key(&Key::Named(NamedKey::Space), pressed, false);
+        scroll(-30.0);
+        assert!(space(true) && space(false));
+        assert_eq!(window.get_detail_page(), 1);
+        browser.close_detail();
+
+        let height = window.get_grid_view_height();
+        scroll(-height);
+        clock.set(HOVER_DELAY);
+        update_timers_and_animations();
+        assert!(!browser.hover_timer.running());
+        assert!(!window.get_preview_visible());
+        assert!(browser.detail_middle(ElementState::Pressed));
+        assert!(browser.detail_middle(ElementState::Released));
+        assert_eq!(window.get_detail_page(), 2);
+        browser.close_detail();
+
+        // 页脚不属于纸面，不应沿用上一页的指针目标。
+        window.invoke_scroll_thumbnail_grid(2.0 * height + initial.paper[1] - position.y - 12.0);
+        update_timers_and_animations();
+        assert!(!space(true));
+    }
+
+    #[test]
+    fn single_column_fits_the_view_and_only_zooms_on_demand() {
+        let (window, clock) = test_window();
+        let (sender, _jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        window.invoke_document_opened(1, [1.5, 0.5, 1.5].into(), false);
+        window.set_page_count(3);
+        window.set_requested_columns(1);
+        update_timers_and_animations();
+        browser.refresh();
+        let first = window.get_thumbnails().row_data(0).unwrap();
+        assert_eq!(first.paper_height + 42.0, window.get_grid_view_height());
+        assert!((first.paper_width * 1.5 - first.paper_height).abs() < 0.1);
+        assert!(first.paper_width < window.get_paper_width());
+        let pointer = |x| {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x, 250.0),
+            });
+            update_timers_and_animations();
+        };
+        pointer(80.0);
+        assert!(browser.pointer_target.get().is_none());
+        pointer(550.0);
+        assert!(browser.pointer_target.get().is_some());
+        assert!(!browser.hover_timer.running());
+        clock.set(HOVER_DELAY);
+        update_timers_and_animations();
+        assert!(!window.get_preview_visible());
+        assert!(browser.open_detail_from_space());
+        assert!(window.get_detail_visible());
+        browser.close_detail();
+        window.set_requested_columns(3);
+        update_timers_and_animations();
+        window.invoke_hover_thumbnail(0, true, 90.0, 220.0, ThumbnailBounds::default());
+        assert!(browser.hover_timer.running());
+    }
+
+    #[test]
+    fn single_column_upgrades_cached_pdf_after_scrolling_stops() {
+        let (window, clock) = test_window();
+        let (sender, jobs) = channel();
+        let browser = Browser::connect(&window, sender);
+        update_timers_and_animations();
+        window.invoke_document_opened(1, [1.5].into(), false);
+        window.set_page_count(1);
+        browser.refresh();
+        let Ok(Job::Thumbnail(1, 0, old_edge, _)) = jobs.try_recv() else {
+            panic!("missing initial thumbnail");
+        };
+        let old = Image::from_rgb8(SharedPixelBuffer::new(64, 96));
+        window.invoke_thumbnail_ready(1, 0, old, true, 10);
+        window.set_requested_columns(1);
+        update_timers_and_animations();
+        let tile = window.get_thumbnails().row_data(0).unwrap();
+        assert_eq!(tile.image.size().width, 64);
+        assert!(matches!(jobs.try_recv(), Err(TryRecvError::Empty)));
+        clock.set(SCROLL_IDLE);
+        update_timers_and_animations();
+        let Ok(Job::Thumbnail(1, 0, edge, _)) = jobs.try_recv() else {
+            panic!("missing reading upgrade");
+        };
+        assert!(edge > old_edge);
+        assert_eq!(edge, tile.paper_height.ceil() as u32);
+    }
+
+    #[test]
+    fn single_column_uses_physical_pixels_without_the_thumbnail_cap() {
+        assert_eq!(thumbnail_edge(600.0, 900.0, 2.0, 1), 1800);
+        assert_eq!(thumbnail_edge(900.0, 600.0, 2.0, 1), 1800);
+        assert!(thumbnail_edge(600.0, 900.0, 2.0, 2) <= 896);
+        assert_eq!(
+            thumbnail_edge(6000.0, 9000.0, 2.0, 1),
+            PreviewMode::Detail.limits().1 as u32
+        );
     }
 
     #[test]

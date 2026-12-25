@@ -72,7 +72,7 @@ export component Guide inherits Rectangle {
     private property <string> shift: mac ? "⇧" : "Shift";
     private property <[GuideSection]> sections: [
         { title: "预览", rows: [
-            { inputs: ["悬停"], description: "指向缩略图查看大图" },
+            { inputs: ["悬停"], description: "多列时指向缩略图查看大图" },
             { inputs: ["空格", "或", "中键"], description: "进入或退出放大预览" },
             { inputs: ["滚轮"], description: "放大预览时缩放页面" },
             { inputs: ["Esc"], description: "退出预览" },

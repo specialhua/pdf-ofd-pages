@@ -13,6 +13,7 @@ export struct Thumbnail {
     show-source: bool,
     rotation: int,
     top: length,
+    paper-width: length,
     paper-height: length,
     row-paper-height: length,
     image: image,
@@ -381,6 +382,7 @@ component Divider inherits Rectangle {
 
 component PageTile inherits Rectangle {
     in property <Thumbnail> thumbnail;
+    in property <bool> reading;
     in property <bool> enabled;
     callback toggle();
     callback rotate(bool);
@@ -429,6 +431,9 @@ component PageTile inherits Rectangle {
         width: parent.width;
         height: root.thumbnail.paper-height;
         background: Palette.control-background;
+        drop-shadow-blur: root.reading ? 4px : 0px;
+        drop-shadow-offset-y: root.reading ? 1px : 0px;
+        drop-shadow-color: root.reading ? #00000030 : transparent;
         opacity: root.thumbnail.dragging ? 0.45 : 1.0;
         if root.thumbnail.ready && !root.thumbnail.failed: Image {
             width: parent.width;
@@ -868,7 +873,8 @@ export component MainWindow inherits Window {
     out property <int> grid-columns: max(1, min(requested-columns, floor((grid.visible-width - 14px) / 85px)));
     out property <length> paper-width: max(1px, grid.column-width - 8px);
     out property <length> grid-scroll-top: max(0px, -grid.content-y);
-    out property <length> grid-view-height: show-diagnostics ? 0px : grid.visible-height;
+    out property <length> grid-layout-height: grid.visible-height;
+    out property <length> grid-view-height: show-diagnostics ? 0px : grid-layout-height;
     out property <length> grid-origin-x: grid.absolute-position.x;
     out property <length> grid-origin-y: grid.absolute-position.y;
     out property <length> grid-column-width: grid.column-width;
@@ -971,6 +977,21 @@ export component MainWindow inherits Window {
     callback scroll-thumbnail-grid(length);
     scroll-thumbnail-grid(top) => { grid.content-y = -top; }
 
+    // 主动放大与实际布局共用纸张坐标，滚动后无需等待鼠标重新进入。
+    pure function tile-x(thumb: Thumbnail) -> length {
+        return root.grid-columns == 1 ? (grid.visible-width - thumb.paper-width) / 2
+            : mod(thumb.index, root.grid-columns) * grid.column-width + 4px;
+    }
+    pure function tile-y(thumb: Thumbnail) -> length {
+        return thumb.top + (root.grid-columns == 1 ? 6px : 4px);
+    }
+    public pure function grid-paper-bounds(thumb: Thumbnail) -> ThumbnailBounds {
+        let left = root.grid-origin-x + root.tile-x(thumb);
+        let top = root.grid-origin-y + grid.content-y + root.tile-y(thumb)
+            + (thumb.row-paper-height - thumb.paper-height) / 2;
+        return { left: left, top: top, right: left + thumb.paper-width, bottom: top + thumb.paper-height };
+    }
+
     function open-repository(url: string) {
         if !Platform.open-url(url) {
             root.repo-url-open-failed(url);
@@ -1005,7 +1026,10 @@ export component MainWindow inherits Window {
     }
     changed grid-columns => { root.grid-moved(); }
     changed paper-width => { root.grid-moved(); }
-    changed grid-view-height => { root.thumbnail-window-changed(); }
+    changed grid-view-height => {
+        if root.grid-columns == 1 { root.grid-moved(); }
+        else { root.thumbnail-window-changed(); }
+    }
     changed width => {
         root.tooltip-visible = false;
         root.cancel-preview();
@@ -1288,11 +1312,12 @@ export component MainWindow inherits Window {
                 property <length> column-width: (self.visible-width - 14px) / root.grid-columns;
 
                 for thumb in root.thumbnails: PageTile {
-                    x: mod(thumb.index, root.grid-columns) * grid.column-width + 4px;
-                    y: thumb.top + 4px;
-                    width: root.paper-width;
+                    x: root.tile-x(thumb);
+                    y: root.tile-y(thumb);
+                    width: thumb.paper-width;
                     height: thumb.row-paper-height + 30px;
                     thumbnail: thumb;
+                    reading: root.grid-columns == 1;
                     enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible && !root.info-dialog-visible;
                     toggle => { root.toggle-page(thumb.index); }
                     rotate(cw) => { root.rotate-page(thumb.index, cw); }

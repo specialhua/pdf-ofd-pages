@@ -168,7 +168,7 @@ impl Document {
                 width: edge,
                 height: edge,
             },
-            PreviewMode::Hover,
+            PreviewMode::Detail,
         )
     }
 
