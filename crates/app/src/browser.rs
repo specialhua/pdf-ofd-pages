@@ -26,6 +26,7 @@ use slint::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -620,6 +621,15 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+    Close,
+    OpenPicker,
+    OpenPath(PathBuf),
+}
+
+type OpenPickerHandler = Box<dyn Fn(&MainWindow)>;
+
 pub struct Browser {
     window: Weak<MainWindow>,
     worker: Sender<Job>,
@@ -654,6 +664,10 @@ pub struct Browser {
     landing_scroll: Cell<f32>,
     scroll_samples: RefCell<crate::perf::ScrollSamples>,
     scroll_report_timer: Timer,
+    pending_action: RefCell<Option<PendingAction>>,
+    exporting_for_pending: Cell<bool>,
+    force_close: Cell<bool>,
+    open_picker: RefCell<Option<OpenPickerHandler>>,
 }
 
 impl Browser {
@@ -713,6 +727,10 @@ impl Browser {
             landing_scroll: Cell::default(),
             scroll_samples: RefCell::default(),
             scroll_report_timer: Timer::default(),
+            pending_action: RefCell::new(None),
+            exporting_for_pending: Cell::new(false),
+            force_close: Cell::new(false),
+            open_picker: RefCell::new(None),
         });
 
         let view = Rc::clone(&browser);
@@ -724,6 +742,9 @@ impl Browser {
             view.scroll_report_timer.stop();
             view.scroll_samples.take();
             view.clear_drag_ui();
+            view.pending_action.borrow_mut().take();
+            view.exporting_for_pending.set(false);
+            view.force_close.set(false);
             let mut state = view.state.borrow_mut();
             state.revision = revision;
             state.pages = PageList::new(ratios.row_count());
@@ -765,6 +786,7 @@ impl Browser {
                 window.set_thumbnail_report("".into());
                 window.set_removed_visible(false);
                 window.set_ofd_confirm_visible(false);
+                window.set_unsaved_confirm_visible(false);
                 window.set_info_dialog_visible(false);
                 view.sync_page_meta(&window);
             }
@@ -987,9 +1009,7 @@ impl Browser {
                 }
                 WindowEvent::DroppedFile(path) => {
                     view.dismiss_preview();
-                    if let Some(window) = view.window.upgrade() {
-                        crate::submit(&window, &view.worker, Job::Open(path.clone()));
-                    }
+                    view.request_open_path(path.clone());
                     return EventResult::PreventDefault;
                 }
                 WindowEvent::ModifiersChanged(mods) => {
@@ -1003,6 +1023,10 @@ impl Browser {
                             return EventResult::PreventDefault;
                         }
                         if let Some(window) = view.window.upgrade() {
+                            if window.get_unsaved_confirm_visible() {
+                                window.invoke_cancel_unsaved_confirm();
+                                return EventResult::PreventDefault;
+                            }
                             if window.get_info_dialog_visible() {
                                 window.set_info_dialog_visible(false);
                                 return EventResult::PreventDefault;
@@ -1027,6 +1051,7 @@ impl Browser {
                             !w.get_busy()
                                 && !w.get_range_input_focused()
                                 && !w.get_ofd_confirm_visible()
+                                && !w.get_unsaved_confirm_visible()
                                 && !w.get_info_dialog_visible()
                         });
                         if can_handle {
@@ -1083,10 +1108,25 @@ impl Browser {
         let view = Rc::downgrade(&browser);
         window.window().on_close_requested(move || {
             if let Some(view) = view.upgrade() {
-                view.cancel_preview();
-                view.screen_preview.destroy();
+                view.handle_close_requested()
+            } else {
+                slint::CloseRequestResponse::HideWindow
             }
-            slint::CloseRequestResponse::HideWindow
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_confirm_discard_unsaved(move || {
+            view.confirm_discard_unsaved();
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_confirm_export_unsaved(move || {
+            view.confirm_export_unsaved();
+        });
+
+        let view = Rc::clone(&browser);
+        window.on_cancel_unsaved_confirm(move || {
+            view.cancel_unsaved_confirm();
         });
 
         let view = Rc::clone(&browser);
@@ -1516,6 +1556,137 @@ impl Browser {
         });
 
         browser
+    }
+
+    pub fn set_open_picker(&self, handler: impl Fn(&MainWindow) + 'static) {
+        *self.open_picker.borrow_mut() = Some(Box::new(handler));
+    }
+
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.state.borrow().pages.has_unsaved_edits()
+    }
+
+    pub fn request_open_picker(&self) {
+        self.guard_action(PendingAction::OpenPicker);
+    }
+
+    pub fn request_open_path(&self, path: PathBuf) {
+        self.guard_action(PendingAction::OpenPath(path));
+    }
+
+    pub fn handle_close_requested(&self) -> slint::CloseRequestResponse {
+        if self.force_close.get() || !self.has_unsaved_edits() {
+            self.cancel_preview();
+            self.screen_preview.destroy();
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        if let Some(window) = self.window.upgrade() {
+            if !window.get_busy() {
+                self.prompt_unsaved(&window, PendingAction::Close);
+            }
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    }
+
+    pub fn finish_export(&self, revision: i32, succeeded: bool, exported: &[ExportPage]) {
+        if succeeded {
+            let mut state = self.state.borrow_mut();
+            if state.revision == revision {
+                state.pages.mark_exported(exported);
+            }
+        }
+        if self.exporting_for_pending.replace(false) {
+            let pending = self.pending_action.borrow_mut().take();
+            if succeeded && !self.has_unsaved_edits() {
+                if let (Some(window), Some(action)) = (self.window.upgrade(), pending) {
+                    self.execute_pending_action(&window, action);
+                }
+            }
+        }
+    }
+
+    pub fn cancel_pending_export(&self) {
+        self.exporting_for_pending.set(false);
+        self.pending_action.borrow_mut().take();
+    }
+
+    fn guard_action(&self, action: PendingAction) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.has_unsaved_edits() {
+            if !window.get_busy() {
+                self.prompt_unsaved(&window, action);
+            }
+            return;
+        }
+        self.execute_pending_action(&window, action);
+    }
+
+    fn prompt_unsaved(&self, window: &MainWindow, action: PendingAction) {
+        self.cancel_preview();
+        let message = match &action {
+            PendingAction::Close => {
+                "当前文档有尚未导出的页面整理（旋转、调序或移除），关闭窗口将丢失这些修改。是否先导出？"
+            }
+            PendingAction::OpenPicker | PendingAction::OpenPath(_) => {
+                "当前文档有尚未导出的页面整理（旋转、调序或移除），打开新文件将丢失这些修改。是否先导出？"
+            }
+        };
+        self.exporting_for_pending.set(false);
+        *self.pending_action.borrow_mut() = Some(action);
+        window.set_unsaved_confirm_message(message.into());
+        window.set_unsaved_confirm_visible(true);
+    }
+
+    fn execute_pending_action(&self, window: &MainWindow, action: PendingAction) {
+        match action {
+            PendingAction::Close => {
+                self.force_close.set(true);
+                self.cancel_preview();
+                self.screen_preview.destroy();
+                let _ = window.hide();
+            }
+            PendingAction::OpenPicker => {
+                if let Some(handler) = self.open_picker.borrow().as_ref() {
+                    handler(window);
+                }
+            }
+            PendingAction::OpenPath(path) => {
+                let _ = crate::submit(window, &self.worker, Job::Open(path));
+            }
+        }
+    }
+
+    fn confirm_discard_unsaved(&self) {
+        self.exporting_for_pending.set(false);
+        let action = self.pending_action.borrow_mut().take();
+        if let Some(window) = self.window.upgrade() {
+            window.set_unsaved_confirm_visible(false);
+            if let Some(action) = action {
+                self.execute_pending_action(&window, action);
+            }
+        }
+    }
+
+    fn confirm_export_unsaved(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        window.set_unsaved_confirm_visible(false);
+        if self.pending_action.borrow().is_none() {
+            return;
+        }
+        self.exporting_for_pending.set(true);
+        window.invoke_export_selection(window.get_is_ofd());
+    }
+
+    fn cancel_unsaved_confirm(&self) {
+        self.exporting_for_pending.set(false);
+        self.pending_action.borrow_mut().take();
+        if let Some(window) = self.window.upgrade() {
+            window.set_unsaved_confirm_visible(false);
+        }
     }
 
     fn do_undo(&self) {
@@ -2005,6 +2176,7 @@ impl Browser {
         if window.get_busy()
             || window.get_info_dialog_visible()
             || window.get_ofd_confirm_visible()
+            || window.get_unsaved_confirm_visible()
             || self.state.borrow().drag.is_some()
         {
             return false;
@@ -4524,5 +4696,144 @@ mod tests {
         let report_after_paint = window.get_report();
         assert!(report_after_paint.contains("末帧绘制 "));
         assert!(!report_after_paint.contains("末帧绘制 测量中…"));
+    }
+
+    #[test]
+    fn unsaved_guard_blocks_close_and_open_when_dirty_and_resumes_after_discard_or_export() {
+        let (window, _clock) = test_window();
+        let (sender, requests) = channel();
+        let browser = Browser::connect(&window, sender);
+        let picker_calls = Rc::new(Cell::new(0));
+        let picker_counter = Rc::clone(&picker_calls);
+        browser.set_open_picker(move |_| {
+            picker_counter.set(picker_counter.get() + 1);
+        });
+
+        let export_calls = Rc::new(Cell::new(0));
+        let export_counter = Rc::clone(&export_calls);
+        window.on_export_selection(move |_as_ofd| {
+            export_counter.set(export_counter.get() + 1);
+        });
+
+        window.invoke_document_opened(1, [1.5; 3].into(), false);
+        window.set_source_page_count(3);
+        browser.refresh();
+        while requests.try_recv().is_ok() {}
+
+        // 未修改时直接放行打开文件、路径打开和关闭。
+        browser.request_open_picker();
+        assert_eq!(picker_calls.get(), 1);
+        assert!(!window.get_unsaved_confirm_visible());
+
+        browser.request_open_path(PathBuf::from("clean.pdf"));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Open(path)) if path == std::path::Path::new("clean.pdf")
+        ));
+        window.set_busy(false);
+        assert!(!window.get_unsaved_confirm_visible());
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::HideWindow
+        );
+
+        // 旋转后变脏：关闭请求被拦截并弹出确认框，且详情预览被阻止。
+        window.invoke_rotate_page(0, true);
+        assert!(browser.has_unsaved_edits());
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::KeepWindowShown
+        );
+        assert!(window.get_unsaved_confirm_visible());
+        assert_eq!(*browser.pending_action.borrow(), Some(PendingAction::Close));
+        window.invoke_hover_thumbnail(0, true, 120.0, 120.0, ThumbnailBounds::default());
+        assert!(!browser.open_detail());
+
+        // 取消弹窗清空待执行动作。
+        window.invoke_cancel_unsaved_confirm();
+        assert!(!window.get_unsaved_confirm_visible());
+        assert!(browser.pending_action.borrow().is_none());
+
+        // 拖入/打开路径时拦截，点击「放弃修改」后提交 Job::Open。
+        browser.request_open_path(PathBuf::from("next.pdf"));
+        assert!(window.get_unsaved_confirm_visible());
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+        window.invoke_confirm_discard_unsaved();
+        assert!(!window.get_unsaved_confirm_visible());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Open(path)) if path == std::path::Path::new("next.pdf")
+        ));
+        window.set_busy(false);
+
+        // 再次请求打开文件选择器，点击「导出」：若仅导出部分勾选页，仍保持脏状态且不继续打开。
+        window.invoke_toggle_page(0);
+        browser.request_open_picker();
+        assert!(window.get_unsaved_confirm_visible());
+        window.invoke_confirm_export_unsaved();
+        assert!(!window.get_unsaved_confirm_visible());
+        assert_eq!(export_calls.get(), 1);
+        let partial = browser.export_pages(&window).unwrap();
+        assert_eq!(partial.len(), 1);
+        browser.finish_export(1, true, &partial);
+        assert!(browser.has_unsaved_edits());
+        assert_eq!(picker_calls.get(), 1);
+
+        // 导出失败或取消保存/OFD 确认时清空待执行动作，不继续打开。
+        window.invoke_select_all(false);
+        browser.request_open_picker();
+        window.invoke_confirm_export_unsaved();
+        assert_eq!(export_calls.get(), 2);
+        browser.finish_export(1, false, &[]);
+        assert!(browser.has_unsaved_edits());
+        assert_eq!(picker_calls.get(), 1);
+
+        browser.request_open_picker();
+        window.invoke_confirm_export_unsaved();
+        assert_eq!(export_calls.get(), 3);
+        browser.cancel_pending_export();
+        assert!(browser.pending_action.borrow().is_none());
+        assert!(!browser.exporting_for_pending.get());
+        assert_eq!(picker_calls.get(), 1);
+
+        // 全量导出成功后清除脏状态并恢复待执行动作（打开选择器），后续关闭不再弹窗。
+        browser.request_open_picker();
+        window.invoke_confirm_export_unsaved();
+        assert_eq!(export_calls.get(), 4);
+        let full = browser.export_pages(&window).unwrap();
+        assert_eq!(full.len(), 3);
+        browser.finish_export(1, true, &full);
+        assert!(!browser.has_unsaved_edits());
+        assert_eq!(picker_calls.get(), 2);
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::HideWindow
+        );
+
+        // 再次修改后弹出确认框，打开新文档时自动重置弹窗状态与脏标记。
+        window.invoke_rotate_page(1, true);
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::KeepWindowShown
+        );
+        assert!(window.get_unsaved_confirm_visible());
+        window.invoke_document_opened(2, [1.5; 2].into(), false);
+        assert!(!window.get_unsaved_confirm_visible());
+        assert!(!browser.has_unsaved_edits());
+        assert!(browser.pending_action.borrow().is_none());
+
+        // 脏状态下点击关闭并选择「放弃修改」，force_close 置位且关闭不再拦截。
+        window.invoke_rotate_page(0, true);
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::KeepWindowShown
+        );
+        window.invoke_confirm_discard_unsaved();
+        assert!(!window.get_unsaved_confirm_visible());
+        assert!(browser.force_close.get());
+        assert_eq!(
+            browser.handle_close_requested(),
+            slint::CloseRequestResponse::HideWindow
+        );
     }
 }
