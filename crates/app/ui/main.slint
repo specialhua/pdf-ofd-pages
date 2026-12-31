@@ -891,6 +891,9 @@ export component MainWindow inherits Window {
     in property <string> ofd-confirm-changes;
     in property <string> ofd-confirm-pages-note;
     in property <bool> ofd-confirm-has-selected-stamps;
+    // 未保存页面整理确认弹窗
+    in-out property <bool> unsaved-confirm-visible;
+    in property <string> unsaved-confirm-message;
     // 操作指南与关于弹窗
     in property <bool> is-macos;
     private property <bool> guide-mode;
@@ -985,6 +988,10 @@ export component MainWindow inherits Window {
     callback confirm-export-ofd();
     callback confirm-export-pdf-instead();
     callback cancel-export-confirm();
+    callback confirm-discard-unsaved();
+    callback confirm-export-unsaved();
+    callback cancel-unsaved-confirm();
+    callback export-finished();
     callback export-diagnostics();
     callback repo-url-copied();
     callback repo-url-open-failed(string);
@@ -1091,6 +1098,10 @@ export component MainWindow inherits Window {
         root.cancel-preview();
     }
     changed ofd-confirm-visible => {
+        root.tooltip-visible = false;
+        root.cancel-preview();
+    }
+    changed unsaved-confirm-visible => {
         root.tooltip-visible = false;
         root.cancel-preview();
     }
@@ -1366,7 +1377,7 @@ export component MainWindow inherits Window {
                     height: thumb.row-paper-height + 30px;
                     thumbnail: thumb;
                     reading: root.grid-columns == 1;
-                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible && !root.info-dialog-visible;
+                    enabled: !root.busy && !root.show-diagnostics && !root.removed-visible && !root.ofd-confirm-visible && !root.unsaved-confirm-visible && !root.info-dialog-visible;
                     toggle => { root.toggle-page(thumb.index); }
                     rotate(cw) => { root.rotate-page(thumb.index, cw); }
                     remove => { root.remove-page(thumb.index); }
@@ -1981,6 +1992,63 @@ export component MainWindow inherits Window {
             accessible-label: "关闭";
             clicked => { root.info-dialog-visible = false; }
             tip(show, text, x, y) => { root.set-tooltip(show, text, x, y); }
+        }
+    }
+
+    // 未保存页面整理确认弹窗
+    if root.unsaved-confirm-visible: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+        TouchArea {
+            clicked => { root.cancel-unsaved-confirm(); }
+        }
+    }
+    if root.unsaved-confirm-visible: Rectangle {
+        width: min(440px, root.width - 40px);
+        height: unsaved-confirm-layout.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Palette.color-scheme == ColorScheme.dark ? #2b2b2b : #ffffff;
+        border-width: 1px;
+        border-color: Palette.border;
+        border-radius: 10px;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000066;
+        TouchArea { }
+        unsaved-confirm-layout := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text {
+                text: "未保存的页面整理";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            Text {
+                text: root.unsaved-confirm-message;
+                wrap: word-wrap;
+                opacity: 0.9;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: "取消";
+                    clicked => { root.cancel-unsaved-confirm(); }
+                }
+                Button {
+                    text: "放弃修改";
+                    enabled: !root.busy;
+                    clicked => { root.confirm-discard-unsaved(); }
+                }
+                Button {
+                    text: "导出";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.confirm-export-unsaved(); }
+                }
+            }
         }
     }
 

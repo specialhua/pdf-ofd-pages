@@ -339,6 +339,9 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
     let worker_dir = Arc::clone(&current_dir);
     let ofd_meta: Arc<Mutex<Option<OfdExportMetadata>>> = Arc::new(Mutex::new(None));
     let worker_ofd_meta = Arc::clone(&ofd_meta);
+    let export_outcomes: Arc<Mutex<VecDeque<ExportOutcome>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let worker_export_outcomes = Arc::clone(&export_outcomes);
     let thumbnail_pool = thumbnails::start(&weak, &active_revision, &viewport, &telemetry);
     let diagnostics = Arc::new(Mutex::new(DiagnosticLog::default()));
     let worker_telemetry = Arc::clone(&telemetry);
@@ -379,6 +382,7 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                     &worker_diagnostics,
                     &worker_dir,
                     &worker_ofd_meta,
+                    &worker_export_outcomes,
                 ) {
                     SessionEnd::Switch(opened) => {
                         drop(doc);
@@ -427,17 +431,26 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
                     thumbnails::complete(&weak, request_revision, index, None, begin, false);
                 }
                 Job::Export(..) => {
+                    if let Ok(mut guard) = worker_export_outcomes.lock() {
+                        guard.push_back(ExportOutcome {
+                            revision,
+                            succeeded: false,
+                            pages: Vec::new(),
+                        });
+                    }
                     let _ = weak.upgrade_in_event_loop(move |window| {
                         window.set_status_error(true);
                         window.set_status("没有打开的文件".into());
                         window.set_busy(false);
+                        window.invoke_export_finished();
                     });
                 }
             }
         }
     });
 
-    connect(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let browser = connect(
         &window,
         &sender,
         viewport,
@@ -445,16 +458,20 @@ fn run_gui(initial: Option<PathBuf>, started: Instant) -> Result<(), slint::Plat
         diagnostics,
         current_dir,
         ofd_meta,
+        export_outcomes,
     );
     #[cfg(target_os = "macos")]
     let _macos_open_guard = {
-        let open_sender = sender.clone();
+        let open_browser = Rc::clone(&browser);
         let open_weak = window.as_weak();
         macos_open::install(move |path| {
-            let open_sender = open_sender.clone();
-            let _ = open_weak.upgrade_in_event_loop(move |window| {
-                let _ = window.show();
-                submit(&window, &open_sender, Job::Open(path));
+            let open_browser = Rc::clone(&open_browser);
+            let open_weak = open_weak.clone();
+            let _ = slint::spawn_local(async move {
+                if let Some(window) = open_weak.upgrade() {
+                    let _ = window.show();
+                    open_browser.request_open_path(path);
+                }
             });
         })
     };
@@ -473,6 +490,13 @@ struct PendingOfdExport {
     suffix: String,
 }
 
+struct ExportOutcome {
+    revision: i32,
+    succeeded: bool,
+    pages: Vec<ExportPage>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn connect(
     window: &MainWindow,
     sender: &Sender<Job>,
@@ -481,7 +505,8 @@ fn connect(
     diagnostics: Arc<Mutex<DiagnosticLog>>,
     current_dir: Arc<Mutex<Option<PathBuf>>>,
     ofd_meta: Arc<Mutex<Option<OfdExportMetadata>>>,
-) {
+    export_outcomes: Arc<Mutex<VecDeque<ExportOutcome>>>,
+) -> Rc<browser::Browser> {
     let browser = browser::Browser::connect_with_viewport(
         window,
         sender.clone(),
@@ -491,24 +516,24 @@ fn connect(
     );
     let pending_ofd_export: Rc<RefCell<Option<PendingOfdExport>>> = Rc::new(RefCell::new(None));
     let open = sender.clone();
-    let weak = window.as_weak();
+    browser.set_open_picker(move |window| {
+        launch_open_file_dialog(window, &open);
+    });
+
+    let open_browser = Rc::clone(&browser);
     window.on_open(move || {
-        let Some(window) = weak.upgrade() else { return };
-        window.set_busy(true);
-        let open = open.clone();
-        let weak = weak.clone();
-        let picked = rfd::AsyncFileDialog::new()
-            .add_filter("PDF / OFD", &["pdf", "ofd", "PDF", "OFD"])
-            .pick_file();
-        let _ = slint::spawn_local(async move {
-            let path = picked.await.map(|file| file.path().to_owned());
-            if let Some(window) = weak.upgrade() {
-                window.set_busy(false);
-                if let Some(path) = path {
-                    submit(&window, &open, Job::Open(path));
-                }
-            }
-        });
+        open_browser.request_open_picker();
+    });
+
+    let finished_browser = Rc::clone(&browser);
+    window.on_export_finished(move || {
+        let drained: Vec<_> = export_outcomes
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        for outcome in drained {
+            finished_browser.finish_export(outcome.revision, outcome.succeeded, &outcome.pages);
+        }
     });
 
     let export = sender.clone();
@@ -516,6 +541,7 @@ fn connect(
     let export_dir = Arc::clone(&current_dir);
     let export_meta = Arc::clone(&ofd_meta);
     let pending = Rc::clone(&pending_ofd_export);
+    let export_browser = Rc::clone(&browser);
     window.on_export_selection(move |as_ofd| {
         let Some(window) = weak.upgrade() else { return };
         let format = if as_ofd {
@@ -523,16 +549,17 @@ fn connect(
         } else {
             ExportFormat::Pdf
         };
-        let pages = match browser.export_pages(&window) {
+        let pages = match export_browser.export_pages(&window) {
             Ok(pages) => pages,
             Err(error) => {
+                export_browser.cancel_pending_export();
                 window.set_status_error(true);
                 window.set_status(error.into());
                 return;
             }
         };
         // 导出所选页时把页码写进默认文件名（如「合同_第3-9,12页」），事后看文件名就知道内容。
-        let suffix = match browser.export_name_hint() {
+        let suffix = match export_browser.export_name_hint() {
             Some(ranges) => format!("第{ranges}页"),
             None if window.get_pages_modified() => "整理".to_owned(),
             None => "提取".to_owned(),
@@ -551,13 +578,22 @@ fn connect(
                 }
             }
         }
-        launch_export_save_dialog(&window, &export, &export_dir, pages, suffix, format);
+        launch_export_save_dialog(
+            &window,
+            &export,
+            &export_dir,
+            &export_browser,
+            pages,
+            suffix,
+            format,
+        );
     });
 
     let export = sender.clone();
     let weak = window.as_weak();
     let export_dir = Arc::clone(&current_dir);
     let pending = Rc::clone(&pending_ofd_export);
+    let ofd_browser = Rc::clone(&browser);
     window.on_confirm_export_ofd(move || {
         let Some(window) = weak.upgrade() else { return };
         window.set_ofd_confirm_visible(false);
@@ -566,6 +602,7 @@ fn connect(
                 &window,
                 &export,
                 &export_dir,
+                &ofd_browser,
                 pages,
                 suffix,
                 ExportFormat::Ofd,
@@ -577,6 +614,7 @@ fn connect(
     let weak = window.as_weak();
     let export_dir = Arc::clone(&current_dir);
     let pending = Rc::clone(&pending_ofd_export);
+    let pdf_browser = Rc::clone(&browser);
     window.on_confirm_export_pdf_instead(move || {
         let Some(window) = weak.upgrade() else { return };
         window.set_ofd_confirm_visible(false);
@@ -585,6 +623,7 @@ fn connect(
                 &window,
                 &export,
                 &export_dir,
+                &pdf_browser,
                 pages,
                 suffix,
                 ExportFormat::Pdf,
@@ -594,8 +633,10 @@ fn connect(
 
     let weak = window.as_weak();
     let pending = Rc::clone(&pending_ofd_export);
+    let cancel_browser = Rc::clone(&browser);
     window.on_cancel_export_confirm(move || {
         pending.borrow_mut().take();
+        cancel_browser.cancel_pending_export();
         if let Some(window) = weak.upgrade() {
             window.set_ofd_confirm_visible(false);
         }
@@ -665,12 +706,33 @@ fn connect(
             window.set_status(format!("无法打开浏览器，请手动访问 {url}").into());
         }
     });
+
+    browser
+}
+
+fn launch_open_file_dialog(window: &MainWindow, open: &Sender<Job>) {
+    window.set_busy(true);
+    let open = open.clone();
+    let weak = window.as_weak();
+    let picked = rfd::AsyncFileDialog::new()
+        .add_filter("PDF / OFD", &["pdf", "ofd", "PDF", "OFD"])
+        .pick_file();
+    let _ = slint::spawn_local(async move {
+        let path = picked.await.map(|file| file.path().to_owned());
+        if let Some(window) = weak.upgrade() {
+            window.set_busy(false);
+            if let Some(path) = path {
+                let _ = submit(&window, &open, Job::Open(path));
+            }
+        }
+    });
 }
 
 fn launch_export_save_dialog(
     window: &MainWindow,
     export: &Sender<Job>,
     current_dir: &Mutex<Option<PathBuf>>,
+    browser: &Rc<browser::Browser>,
     pages: Vec<ExportPage>,
     suffix: String,
     format: ExportFormat,
@@ -678,6 +740,7 @@ fn launch_export_save_dialog(
     window.set_busy(true);
     let export = export.clone();
     let weak = window.as_weak();
+    let browser = Rc::clone(browser);
     let filename = window.get_file_name();
     let stem = Path::new(filename.as_str())
         .file_stem()
@@ -699,7 +762,11 @@ fn launch_export_save_dialog(
                 if path.extension().is_none() {
                     path.set_extension(extension);
                 }
-                submit(&window, &export, Job::Export(path, pages, format));
+                if !submit(&window, &export, Job::Export(path, pages, format)) {
+                    browser.cancel_pending_export();
+                }
+            } else {
+                browser.cancel_pending_export();
             }
         }
     });
@@ -778,14 +845,16 @@ fn build_diagnostics_export(thumbnail_report: &str, report: &str) -> String {
     }
 }
 
-fn submit(window: &MainWindow, sender: &Sender<Job>, job: Job) {
+fn submit(window: &MainWindow, sender: &Sender<Job>, job: Job) -> bool {
     if sender.send(job).is_ok() {
         window.set_busy(true);
         window.set_status_error(false);
         window.set_status("正在处理…".into());
+        true
     } else {
         window.set_status_error(true);
         window.set_status("后台任务已退出，请重新启动程序".into());
+        false
     }
 }
 
@@ -1021,6 +1090,7 @@ fn run_document_session(
     diagnostics: &Mutex<DiagnosticLog>,
     current_dir: &Mutex<Option<PathBuf>>,
     ofd_meta: &Mutex<Option<OfdExportMetadata>>,
+    export_outcomes: &Mutex<VecDeque<ExportOutcome>>,
 ) -> SessionEnd {
     let mut previews = PreviewCache::new(PREVIEW_CACHE_LIMIT, PREVIEW_CACHE_MAX_BYTES);
 
@@ -1164,14 +1234,15 @@ fn run_document_session(
                 thumbnails::complete(weak, request_revision, index, None, begin, false);
             }
             Job::Export(output, pages, format) => {
-                let (is_error, status, warnings) = match format {
+                let (succeeded, is_error, status, warnings) = match format {
                     ExportFormat::Pdf => match extract::save_pdf(doc, source, &output, &pages) {
                         Ok(()) => (
+                            true,
                             false,
                             format!("已导出 {} 页：{}", pages.len(), output.display()),
                             Vec::new(),
                         ),
-                        Err(error) => (true, error, Vec::new()),
+                        Err(error) => (false, true, error, Vec::new()),
                     },
                     ExportFormat::Ofd => match extract::save_ofd(doc, source, &output, &pages) {
                         Ok(summary) => {
@@ -1186,11 +1257,19 @@ fn run_document_session(
                                     format!("已导出 {} 页：{}", pages.len(), output.display())
                                 }
                             };
-                            (is_warning, message, summary.reference_warnings)
+                            (true, is_warning, message, summary.reference_warnings)
                         }
-                        Err(error) => (true, error, Vec::new()),
+                        Err(error) => (false, true, error, Vec::new()),
                     },
                 };
+                let current_rev = *revision;
+                if let Ok(mut guard) = export_outcomes.lock() {
+                    guard.push_back(ExportOutcome {
+                        revision: current_rev,
+                        succeeded,
+                        pages,
+                    });
+                }
                 // 导出阶段产生的 lopdf/ofdrw 临时对象树已释放，主动归还空闲堆页。
                 memory::trim();
                 let report = push_diagnostics(diagnostics, status.clone(), warnings);
@@ -1199,6 +1278,7 @@ fn run_document_session(
                     window.set_status_error(is_error);
                     window.set_status(status.into());
                     window.set_busy(false);
+                    window.invoke_export_finished();
                 });
             }
         }

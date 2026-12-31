@@ -64,6 +64,7 @@ pub struct PageList {
     undo_stack: Vec<Vec<Page>>,
     redo_stack: Vec<Vec<Page>>,
     last_clicked: Option<usize>,
+    exported_snapshot: Option<Vec<ExportPage>>,
 }
 
 impl PageList {
@@ -74,6 +75,7 @@ impl PageList {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_clicked: None,
+            exported_snapshot: None,
         }
     }
 
@@ -110,6 +112,35 @@ impl PageList {
                 .iter()
                 .enumerate()
                 .any(|(slot, page)| page.source_index != slot || page.rotation != Rotation::Deg0)
+    }
+
+    pub fn all_export_pages(&self) -> Vec<ExportPage> {
+        self.entries
+            .iter()
+            .map(|page| ExportPage {
+                source_page: (page.source_index + 1) as u32,
+                rotation: page.rotation,
+            })
+            .collect()
+    }
+
+    /// 仅当本次导出的页序与旋转完全覆盖当前全部页面时，记录为已导出快照。
+    pub fn mark_exported(&mut self, exported: &[ExportPage]) -> bool {
+        if self.all_export_pages() == exported {
+            self.exported_snapshot = Some(exported.to_vec());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_unsaved_edits(&self) -> bool {
+        if !self.is_modified() {
+            return false;
+        }
+        self.exported_snapshot
+            .as_deref()
+            .is_none_or(|snapshot| snapshot != self.all_export_pages())
     }
 
     pub fn selected_count(&self) -> usize {
@@ -580,5 +611,61 @@ mod tests {
         // 把最后一页拖到最前，只有它本身标为已调序。
         assert!(pages.move_page(3, 0));
         assert_eq!(pages.reordered_flags(), vec![true, false, false, false]);
+    }
+
+    #[test]
+    fn has_unsaved_edits_tracks_edits_undo_reset_and_export_snapshots() {
+        let mut pages = PageList::new(4);
+        assert!(!pages.has_unsaved_edits());
+
+        // 仅勾选页面不构成未保存整理修改。
+        pages.toggle_at(0, false);
+        assert!(!pages.is_modified());
+        assert!(!pages.has_unsaved_edits());
+        pages.select_all(false);
+
+        // 旋转后为未保存状态，撤销回原状后恢复干净。
+        assert!(pages.rotate_at(1, true));
+        assert!(pages.is_modified());
+        assert!(pages.has_unsaved_edits());
+        assert!(pages.undo());
+        assert!(!pages.is_modified());
+        assert!(!pages.has_unsaved_edits());
+
+        // 调序与移除均触发未保存状态；仅导出部分勾选页时仍保持未保存。
+        assert!(pages.move_page(3, 0));
+        assert!(pages.remove_at(2));
+        assert!(pages.has_unsaved_edits());
+
+        pages.toggle_at(0, false);
+        let partial = pages.export_pages();
+        assert_eq!(partial.len(), 1);
+        assert!(!pages.mark_exported(&partial));
+        assert!(pages.has_unsaved_edits());
+
+        // 导出当前全部页后清除未保存标记，同时保持 is_modified 为 true。
+        pages.select_all(false);
+        let full = pages.export_pages();
+        assert_eq!(full.len(), 3);
+        assert!(pages.mark_exported(&full));
+        assert!(pages.is_modified());
+        assert!(!pages.has_unsaved_edits());
+
+        // 已导出后再勾选/取消勾选仍不视为未保存；继续旋转后重新变脏，撤销回已导出快照后再次干净。
+        pages.toggle_at(0, false);
+        assert!(!pages.has_unsaved_edits());
+        assert!(pages.rotate_at(0, true));
+        assert!(pages.has_unsaved_edits());
+        assert!(pages.undo());
+        assert!(!pages.has_unsaved_edits());
+
+        // 继续修改后点击「恢复原状」清空修改，不再有未保存编辑；撤销恢复则回到未保存状态。
+        assert!(pages.rotate_at(1, false));
+        assert!(pages.has_unsaved_edits());
+        assert!(pages.reset());
+        assert!(!pages.is_modified());
+        assert!(!pages.has_unsaved_edits());
+        assert!(pages.undo());
+        assert!(pages.has_unsaved_edits());
     }
 }
